@@ -18,7 +18,7 @@ try:
     from temporalio.common import RetryPolicy
     from temporalio.exceptions import ApplicationError
     from temporalio.testing import WorkflowEnvironment
-    from temporalio.worker import Replayer, Worker
+    from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
     from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
     from temporalio.workflow import ActivityConfig
 
@@ -27,7 +27,8 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('temporalio not installed', allow_module_level=True)
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDefinition
-from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArgs
+from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
@@ -38,12 +39,16 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.tools import ToolDenied
 from pydantic_ai.toolsets import DynamicToolset
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
+from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._temporal import ignore_source_reads_left_open
+from tests.harness.sub_agents._sent import sent_texts
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 pytestmark = [
@@ -58,18 +63,19 @@ _tool_calls = 0
 
 
 def _result_seen(
-    messages: list[ModelRequest | ModelResponse], tool_name: str = 'research', tool_call_id: str = 'research-call'
+    messages: list[ModelRequest | ModelResponse],
+    tool_name: str = 'research',
+    tool_call_id: str = 'research-call',
+    *,
+    denied: bool = False,
 ) -> bool:
     # The model sees the result framed in its `<pyai:data kind="background_tools.tool_result">` tag naming the call.
+    outcome = ' outcome="denied"' if denied else ''
+    tag = f'<pyai:data kind="background_tools.tool_result" tool_name="{tool_name}" tool_call_id="{tool_call_id}"{outcome}>'
     return any(
         isinstance(part, UserPromptPart)
         and not isinstance(part.content, str)
-        and any(
-            isinstance(item, TextContent)
-            and item.content
-            == f'<pyai:data kind="background_tools.tool_result" tool_name="{tool_name}" tool_call_id="{tool_call_id}">'
-            for item in part.content
-        )
+        and any(isinstance(item, TextContent) and item.content == tag for item in part.content)
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
@@ -350,6 +356,157 @@ async def test_background_result_survives_temporal_history_replay(client: Client
 
     assert replay.replay_failure is None
     assert _tool_calls == 1
+
+
+_Delivery = tuple[str, str | None, str]
+_executed: list[str] = []
+_deliveries: list[tuple[int, list[_Delivery]]] = []
+
+
+def _denial_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    [prompt] = sent_texts(messages[:1])
+    calls = [part for message in messages for part in message.parts if isinstance(part, ToolCallPart)]
+    if calls:
+        # A denial can arrive with the receipt. A delegation can finish a model turn later.
+        last = calls[-1]
+        denied = last.tool_call_id in ('blocked', 'after')
+        if not _result_seen(messages, last.tool_name, last.tool_call_id, denied=denied):
+            return ModelResponse(parts=[TextPart('waiting')])
+    tasks = ('blocked', 'allowed', 'over-budget') if prompt == 'delegate' else (prompt,)
+    if len(calls) == len(tasks):
+        return ModelResponse(parts=[TextPart('done')])
+    task = tasks[len(calls)]
+    if prompt == 'delegate':
+        args = {'agent_name': 'worker', 'task': task}
+        return ModelResponse(parts=[ToolCallPart('delegate_task', args, tool_call_id=task)])
+    return ModelResponse(parts=[ToolCallPart('work', {'task': task}, tool_call_id=task)])
+
+
+def _worker(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    [task] = sent_texts(messages)
+    _executed.append(task)
+    return ModelResponse(parts=[TextPart('delegated result')])
+
+
+_hooks = Hooks[None]()
+
+
+@_hooks.on.after_tool_execute(tools=['work'])
+async def _deny_result(
+    ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs, result: object
+) -> object:
+    raise SkipToolExecution(ToolDenied('result withheld'))
+
+
+_worker_agent = Agent(FunctionModel(_worker), name='worker')
+_denial_agent = Agent(
+    FunctionModel(_denial_model),
+    name='background_tools_temporal_denial_agent',
+    deps_type=type(None),
+    capabilities=[
+        BackgroundTools(tools=['work', 'delegate_task']),
+        Permissions('auto', rules=[PermissionRule('deny', tools=['work', 'delegate_task'], args={'task': 'blocked'})]),
+        SubAgents(agents=[SubAgent(_worker_agent, max_calls=1)]),
+        _hooks,
+        TemporalDurability(
+            activity_config=ActivityConfig(
+                start_to_close_timeout=timedelta(seconds=30), retry_policy=RetryPolicy(maximum_attempts=1)
+            )
+        ),
+    ],
+)
+
+
+@_denial_agent.tool_plain
+async def work(task: str) -> str:
+    _executed.append(task)
+    return 'original result'
+
+
+@workflow.defn
+class BackgroundDenialWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await _denial_agent.run(prompt)
+        parts = [
+            (part.tool_call_id, part.outcome, str(part.content))
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, BackgroundToolResultPart)
+        ]
+        _deliveries.append((result.usage.tool_calls, parts))
+        return result.output
+
+
+async def _run_and_replay_denial(client: Client, prompt: str) -> tuple[int, list[_Delivery]]:
+    _executed.clear()
+    _deliveries.clear()
+    # Use the same module in the workflow and the test so we can compare the parts rebuilt on replay.
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[BackgroundDenialWorkflow],
+        plugins=[AgentPlugin(_denial_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        debug_mode=True,
+    ):
+        handle = await client.start_workflow(
+            BackgroundDenialWorkflow.run,
+            prompt,
+            id=f'background-denial-{prompt}',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+        assert await handle.result() == 'done'
+        history = await handle.fetch_history()
+
+    [original] = _deliveries
+    executed = _executed.copy()
+    # Both permission denials and over-budget delegations should settle before scheduling a tool activity.
+    assert sum(
+        event.activity_task_scheduled_event_attributes.activity_type.name.endswith('__call_tool')
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+    ) == len(executed)
+    _deliveries.clear()
+    await Replayer(
+        workflows=[BackgroundDenialWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        debug_mode=True,
+    ).replay_workflow(history)
+    assert _deliveries == [original]
+    assert _executed == executed
+    return original
+
+
+_DENIAL = 'A permission rule denied this tool call, so it did not run. Do not retry it.'
+
+
+async def test_denied_background_call_stays_denied_on_replay(client: Client) -> None:
+    usage, parts = await _run_and_replay_denial(client, 'blocked')
+    assert _executed == []
+    assert usage == 1
+    assert parts == [('blocked', 'denied', _DENIAL)]
+
+
+async def test_denied_background_delegation_leaves_one_slot_on_replay(client: Client) -> None:
+    """Only the second delegation spends the worker's one slot. All three calls count toward run usage."""
+    usage, (denied, allowed, exhausted) = await _run_and_replay_denial(client, 'delegate')
+    assert _executed == ['allowed']
+    assert usage == 3
+    assert denied == ('blocked', 'denied', _DENIAL)
+    assert allowed == ('allowed', None, 'delegated result')
+    assert exhausted[:2] == ('over-budget', None)
+    assert "Delegate budget for 'worker' is exhausted" in exhausted[2]
+
+
+async def test_background_after_hook_skip_counts_the_body_and_the_skip_on_replay(client: Client) -> None:
+    """As in core, the body ran once before the after-hook raised, and the skip catch counts the call again."""
+    usage, parts = await _run_and_replay_denial(client, 'after')
+    assert _executed == ['after']
+    assert usage == 2
+    assert parts == [('after', 'denied', 'result withheld')]
 
 
 async def test_deferred_pause_waits_for_a_background_result_under_temporal(client: Client) -> None:
