@@ -17,19 +17,22 @@ from __future__ import annotations as _annotations
 import bisect
 import dataclasses
 import functools
+import hashlib
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import KW_ONLY
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, TypeAlias, TypeGuard, cast
 
 from typing_extensions import TypedDict
 
 from . import messages as _messages, usage as _usage
 from ._conversation_marks import mark_stored, stored_boundary
 from ._deferred import DeferredToolRequests
-from ._utils import UNSET, Unset, now_utc
+from ._run_conversation import rewritten
+from ._token_estimate import capability_part_text
+from ._utils import UNSET, Unset, is_str_dict, now_utc
 from ._uuid import uuid7
 from .conversation import Conversation
 from .exceptions import UserError
@@ -143,6 +146,14 @@ class ConversationRecord:
     copies them to the new conversation, so it waits on those calls again.
     """
 
+    input_guardrail_records: dict[str, dict[str, list[list[str]]]] = dataclasses.field(
+        default_factory=dict[str, dict[str, list[list[str]]]]
+    )
+    """Screenings added to already stored requests, by entry ID.
+
+    They belong to this conversation. Changing the entries themselves would also change a fork that shares them.
+    """
+
     revision: str = dataclasses.field(default_factory=lambda: str(uuid7()))
     """A token that changes on every save, so concurrent writers can't overwrite each other unnoticed.
 
@@ -197,6 +208,185 @@ def _keep_left_requests(paused: dict[str, DeferredToolRequests], record: Convers
 
 def _part_count(messages: Sequence[_messages.ModelMessage]) -> int:
     return sum(len(message.parts) for message in messages)
+
+
+_ScreeningRecord: TypeAlias = dict[str, list[list[str]]]
+"""Each guard's recorded screening keys on a request: `[part_type, record_id, timestamp_iso, text_digest]`."""
+
+_STORED_SCREENING = '_stored_input_guardrail'
+"""Where `ConversationStore` keeps each loaded or saved request's stored screening, outside its fields."""
+
+
+def _is_screening_key(value: object) -> TypeGuard[list[str]]:
+    return (
+        isinstance(value, list)
+        and len(items := cast('list[object]', value)) == 4
+        and all(isinstance(item, str) for item in items)
+    )
+
+
+def _is_screening_record(value: object) -> TypeGuard[_ScreeningRecord]:
+    return (
+        is_str_dict(value)
+        and bool(value)
+        and all(
+            isinstance(keys, list)
+            and bool(items := cast('list[object]', keys))
+            and all(_is_screening_key(key) for key in items)
+            for keys in value.values()
+        )
+    )
+
+
+def _copy_screening(record: _ScreeningRecord) -> _ScreeningRecord:
+    return {guard: [list(key) for key in keys] for guard, keys in record.items()}
+
+
+def _copy_screenings(records: dict[str, _ScreeningRecord]) -> dict[str, _ScreeningRecord]:
+    return {entry_id: _copy_screening(record) for entry_id, record in records.items() if _is_screening_record(record)}
+
+
+def _screening_record(message: _messages.ModelMessage) -> _ScreeningRecord | None:
+    if isinstance(message, _messages.ModelRequest):
+        framework = (message.metadata or {}).get('__pydantic_ai__')
+        if is_str_dict(framework) and _is_screening_record(record := framework.get('input_guardrail')):
+            return record
+    return None
+
+
+def _with_screening(message: _messages.ModelRequest, record: _ScreeningRecord) -> _messages.ModelRequest:
+    metadata = dict(message.metadata or {})
+    framework = metadata.get('__pydantic_ai__', {})
+    if not is_str_dict(framework):
+        return message
+    metadata['__pydantic_ai__'] = {**framework, 'input_guardrail': _copy_screening(record)}
+    return dataclasses.replace(message, metadata=metadata)
+
+
+def _mark_stored(conversation: Conversation, stored: Sequence[_messages.ModelMessage]) -> None:
+    """Mark `stored` as stored on `conversation`, and remember each request's already-stored screening."""
+    mark_stored(conversation, stored)
+    for message in stored:
+        if (record := _screening_record(message)) is not None:
+            message.__dict__[_STORED_SCREENING] = _copy_screening(record)
+
+
+def _has_unstored_screening(message: _messages.ModelMessage) -> bool:
+    record = _screening_record(message)
+    return record is not None and message.__dict__.get(_STORED_SCREENING) != record
+
+
+def _lowered_parts(message: _messages.ModelRequest) -> list[_messages._CapabilityInstructionPart]:  # pyright: ignore[reportPrivateUsage]
+    return [part for part in message.parts if _messages._is_lowered_system_prompt(part)]  # pyright: ignore[reportPrivateUsage]
+
+
+def _part_screening_key(part: _messages._CapabilityInstructionPart) -> list[str]:  # pyright: ignore[reportPrivateUsage]
+    digest = hashlib.sha256(capability_part_text(part).encode()).hexdigest()[:24]
+    return [type(part).__name__, part.record_id or '', part.timestamp.isoformat(), digest]
+
+
+def _extends_screening(existing: _ScreeningRecord | None, incoming: _ScreeningRecord) -> bool:
+    if existing is None:
+        return True
+    return all(guard in incoming and all(key in incoming[guard] for key in keys) for guard, keys in existing.items())
+
+
+def _same_for_screening(
+    original: _messages.ModelRequest,
+    message: _messages.ModelRequest,
+    record: _ScreeningRecord,
+    *,
+    allow_stamped: bool,
+) -> bool:
+    screened = _with_screening(original, record)
+    if not allow_stamped:
+        return screened == message
+    return _lowered_parts(original) == _lowered_parts(message) and not rewritten(message, screened)
+
+
+def _new_screenings(
+    original: _messages.ModelMessage, message: _messages.ModelMessage, *, allow_stamped: bool = False
+) -> dict[int, _ScreeningRecord]:
+    """Each lowered prompt's own screening keys by part identity, if only a valid screening extension changed."""
+    if (
+        not isinstance(original, _messages.ModelRequest)
+        or not isinstance(message, _messages.ModelRequest)
+        or (record := _screening_record(message)) is None
+        or not _same_for_screening(original, message, record, allow_stamped=allow_stamped)
+        or not _extends_screening(_screening_record(original), record)
+    ):
+        return {}
+    part_keys = [(part, _part_screening_key(part)) for part in _lowered_parts(original)]
+    allowed = {tuple(key) for _, key in part_keys}
+    if not allowed or any(tuple(key) not in allowed for keys in record.values() for key in keys):
+        return {}
+    return {id(part): {guard: [list(key)] for guard, keys in record.items() if key in keys} for part, key in part_keys}
+
+
+def _merge_screening(target: _ScreeningRecord, added: _ScreeningRecord) -> None:
+    for guard, keys in added.items():
+        existing = target.setdefault(guard, [])
+        for key in keys:
+            if key not in existing:
+                existing.append(list(key))
+
+
+def _apply_by_part(
+    entries: list[ConversationEntry],
+    by_part: dict[int, _ScreeningRecord],
+    screenings: dict[str, _ScreeningRecord],
+) -> None:
+    for entry in entries:
+        matched = [record for part in entry.message.parts if (record := by_part.get(id(part)))]
+        if not matched:
+            continue
+        existing = _screening_record(entry.message)
+        merged = _copy_screening(existing) if existing is not None else {}
+        for part_record in matched:
+            _merge_screening(merged, part_record)
+        screenings[entry.id] = merged
+
+
+def _direct_screenings(
+    history: list[ConversationEntry], sent: list[_messages.ModelMessage]
+) -> dict[int, _ScreeningRecord] | None:
+    if len(history) != len(sent):
+        return None
+    by_part: dict[int, _ScreeningRecord] = {}
+    for entry, message in zip(history, sent, strict=True):
+        if not _has_unstored_screening(message):
+            continue
+        if not (added := _new_screenings(entry.message, message, allow_stamped=True)):
+            return None
+        by_part.update(added)
+    return by_part
+
+
+def _matches_screened(
+    entries: list[ConversationEntry],
+    stored: list[_messages.ModelMessage],
+    sent: list[_messages.ModelMessage],
+    screenings: dict[str, _ScreeningRecord],
+    *,
+    allow_stamped: bool = False,
+) -> bool:
+    """Match a history a new guard screened, keeping the record only if nothing else changed.
+
+    Repair can merge adjacent requests, but keeps their lowered prompts by identity. Tie each
+    screening to the entry holding the prompt, never to another occurrence with the same text.
+    """
+    if len(stored) != len(sent):
+        return False
+    by_part: dict[int, _ScreeningRecord] = {}
+    for original, message in zip(stored, sent, strict=True):
+        if original == message or (allow_stamped and not rewritten(message, original)):
+            continue
+        if not (added := _new_screenings(original, message, allow_stamped=allow_stamped)):
+            return False
+        by_part.update(added)
+    if by_part:
+        _apply_by_part(entries, by_part, screenings)
+    return True
 
 
 class ConversationStore(ABC):
@@ -258,7 +448,7 @@ class ConversationStore(ABC):
             deferred_tool_requests=record.deferred_tool_requests,
             revision=record.revision,
         )
-        mark_stored(conversation, conversation.messages)
+        _mark_stored(conversation, conversation.messages)
         return conversation
 
     async def load_entries(
@@ -303,7 +493,7 @@ class ConversationStore(ABC):
         [`new_message_index`][pydantic_ai.conversation.Conversation.new_message_index], as one that
         was loaded, or a run's result from one, does, the messages from that index on are appended
         to the stored conversation. The messages before it aren't compared while they're the ones it
-        was set after, so a history a capability trimmed or rewrote doesn't change what's stored.
+        was set after, though any new input guardrail screening recorded on them is still kept.
 
         Otherwise the messages are compared with the stored history: with the same number of stored
         messages, up to the last one, as `new_message_index` says it holds, say after the
@@ -312,7 +502,8 @@ class ConversationStore(ABC):
         last message both share, keeping the old branch stored. A run cleans the history it's sent
         before it sets that index, merging a stored output tool result with its new prompt, say, so
         the messages before the index can also match the stored ones they were cleaned from, not only
-        as many stored ones. Messages are matched with `==`, so a change only to a field message
+        as many stored ones. An input guardrail's record of screening an existing prompt is kept
+        without branching. Otherwise messages are matched with `==`, so a change only to a field message
         equality ignores, like a file's `media_type` or `identifier`, isn't stored.
 
         The save is checked against the conversation's
@@ -354,15 +545,17 @@ class ConversationStore(ABC):
             raise ConversationConflict(conversation_id)
         branches = list(record.branches) if record is not None else []
         paused = dict(record.branch_deferred_tool_requests) if record is not None else {}
+        screenings = _copy_screenings(record.input_guardrail_records) if record is not None else {}
         boundary = stored_boundary(conversation)
         if record is not None and boundary is not None:
             parent_id = record.head_id
             unsaved = messages[boundary:]
+            await self._record_stored_screenings(record, messages[:boundary], screenings)
         else:
             # Compare only the stored messages the conversation says it holds, so a window isn't
             # taken for a history rewritten from its first message.
             parent_id, unsaved, branches = await self._unsaved_after_history(
-                record, conversation_id, messages, branches, window=conversation.new_message_index
+                record, messages, branches, screenings, window=conversation.new_message_index
             )
         if record is not None and record.head_id in branches:
             _keep_left_requests(paused, record)
@@ -383,39 +576,66 @@ class ConversationStore(ABC):
             metadata=record.metadata if record is not None else None,
             branches=branches,
             branch_deferred_tool_requests=paused,
+            input_guardrail_records=screenings,
         )
         await self.write_record(updated, new_entries=new_entries, expected_revision=expected_revision)
         conversation.revision = updated.revision
-        mark_stored(conversation, messages)
+        _mark_stored(conversation, messages)
         if result is not None:
             result._conversation_saved(updated.revision)  # pyright: ignore[reportPrivateUsage]
         return new_entries
 
+    async def _require_history(
+        self, record: ConversationRecord, *, limit: int | None = None, up_to: str | None = None
+    ) -> list[ConversationEntry]:
+        history = await self._history_of(record, limit=limit, up_to=up_to)
+        if history is None:
+            raise ConversationConflict(record.conversation_id)
+        return history
+
+    async def _record_stored_screenings(
+        self,
+        record: ConversationRecord,
+        sent: list[_messages.ModelMessage],
+        screenings: dict[str, _ScreeningRecord],
+    ) -> None:
+        """Persist new screenings recorded on stored messages during a marked direct run."""
+        if not any(_has_unstored_screening(message) for message in sent):
+            return
+        history = await self._require_history(record, limit=len(sent))
+        by_part = _direct_screenings(history, sent)
+        if by_part is not None:
+            _apply_by_part(history, by_part, screenings)
+            return
+        await self._sent_as_cleaned(record, history, sent, screenings, allow_stamped=True)
+
     async def _unsaved_after_history(
         self,
         record: ConversationRecord | None,
-        conversation_id: str,
         messages: list[_messages.ModelMessage],
         branches: list[str],
+        screenings: dict[str, _ScreeningRecord],
         *,
         window: int | None,
     ) -> tuple[str | None, list[_messages.ModelMessage], list[str]]:
         """Compare `messages` with the last `window` stored ones: the entry the rest follow, the rest, and the branches left."""
-        history = await self._history_of(record, limit=window) if record is not None else []
-        if history is None:
-            raise ConversationConflict(conversation_id)
+        history = await self._require_history(record, limit=window) if record is not None else []
         shared = 0
         for entry, message in zip(history, messages):
             if entry.message != message:
                 break
             shared += 1
+        if shared < len(history) and _matches_screened(
+            history, [entry.message for entry in history], messages[: len(history)], screenings
+        ):
+            shared = len(history)
         if (
             record is not None
             and window is not None
             and shared < len(history)
             # A run's conversation holds at least as many messages as its index says, so fewer are a cut, not cleaning.
             and len(messages) >= window
-            and await self._sent_as_cleaned(record, history, messages[:window])
+            and await self._sent_as_cleaned(record, history, messages[:window], screenings)
         ):
             return record.head_id, messages[window:], branches
         parent_id = history[shared - 1].id if shared else history[0].parent_id if history else None
@@ -425,7 +645,13 @@ class ConversationStore(ABC):
         return parent_id, messages[shared:], branches
 
     async def _sent_as_cleaned(
-        self, record: ConversationRecord, history: list[ConversationEntry], sent: list[_messages.ModelMessage]
+        self,
+        record: ConversationRecord,
+        history: list[ConversationEntry],
+        sent: list[_messages.ModelMessage],
+        screenings: dict[str, _ScreeningRecord],
+        *,
+        allow_stamped: bool = False,
     ) -> bool:
         """Whether `sent` is the last stored messages as a run cleans the history it's sent, say merging adjacent requests.
 
@@ -448,18 +674,17 @@ class ConversationStore(ABC):
             # A request that merges into the next one adds no message, so an entry read back can add none:
             # read at least as many as are missing, and twice as many as last time.
             step = max(len(sent) - len(cleaned), 2 * step, 1)
-            earlier = await self._history_of(record, up_to=first.parent_id, limit=step)
-            if earlier is None:
-                raise ConversationConflict(record.conversation_id)
+            earlier = await self._require_history(record, up_to=first.parent_id, limit=step)
             if not earlier:
                 # A `read_history` that returns nothing for an entry it has can't be read further back.
                 return False
             first, read = earlier[0], len(earlier)
+            history = [*earlier, *history]
             stored = [*(entry.message for entry in earlier), *stored]
             cleaned = _messages.repair_messages(stored, repair_last_response=False)
         if _part_count(cleaned) < parts:
             return False
-        if cleaned == sent:
+        if _matches_screened(history, cleaned, sent, screenings, allow_stamped=allow_stamped):
             return True
 
         @functools.cache
@@ -479,7 +704,9 @@ class ConversationStore(ABC):
         while bound < read and not cleans_to_fewer_parts(bound):
             bound *= 2
         latest = bisect.bisect_left(range(min(bound, read)), True, lo=bound // 2 + 1, key=cleans_to_fewer_parts)
-        return latest > 1 and cleaned_from(latest - 1) == sent
+        return latest > 1 and _matches_screened(
+            history, cleaned_from(latest - 1), sent, screenings, allow_stamped=allow_stamped
+        )
 
     async def branch(
         self,
@@ -545,7 +772,7 @@ class ConversationStore(ABC):
             deferred_tool_requests=branched.deferred_tool_requests,
             revision=branched.revision,
         )
-        mark_stored(conversation, conversation.messages)
+        _mark_stored(conversation, conversation.messages)
         return conversation
 
     async def _kept_history(
@@ -573,9 +800,7 @@ class ConversationStore(ABC):
         self, record: ConversationRecord, history: list[ConversationEntry], from_entry: str
     ) -> list[ConversationEntry]:
         for tip in [None, *reversed(record.branches)]:
-            line = history if tip is None else await self._history_of(record, up_to=tip)
-            if line is None:
-                raise ConversationConflict(record.conversation_id)
+            line = history if tip is None else await self._require_history(record, up_to=tip)
             for index, entry in enumerate(line):
                 if entry.id == from_entry:
                     return line[: index + 1]
@@ -633,6 +858,13 @@ class ConversationStore(ABC):
             scope=scope if scope is not None else record.scope,
             forked_from=record.conversation_id,
             forked_at=head_id,
+            input_guardrail_records=_copy_screenings(
+                {
+                    entry.id: record.input_guardrail_records[entry.id]
+                    for entry in kept
+                    if entry.id in record.input_guardrail_records
+                }
+            ),
         )
         await self.write_record(fork, expected_revision=None)
         forked = Conversation(
@@ -642,7 +874,7 @@ class ConversationStore(ABC):
             deferred_tool_requests=fork.deferred_tool_requests,
             revision=fork.revision,
         )
-        mark_stored(forked, forked.messages)
+        _mark_stored(forked, forked.messages)
         return forked
 
     async def list_conversations(
@@ -757,12 +989,18 @@ class ConversationStore(ABC):
         concurrent save or delete released. That is only an error when the record is unchanged.
         """
         try:
-            return await self.read_history(record.head_id if up_to is None else up_to, limit=limit)
+            history = await self.read_history(record.head_id if up_to is None else up_to, limit=limit)
         except LookupError:
             current = await self.read_record(record.conversation_id)
             if current is not None and current.revision == record.revision:
                 raise
             return None
+        if record.input_guardrail_records:
+            for index, entry in enumerate(history):
+                screened = record.input_guardrail_records.get(entry.id)
+                if _is_screening_record(screened) and isinstance(entry.message, _messages.ModelRequest):
+                    history[index] = dataclasses.replace(entry, message=_with_screening(entry.message, screened))
+        return history
 
     async def read_history(self, head_id: str | None, *, limit: int | None = None) -> list[ConversationEntry]:
         """The entries from the first one up to `head_id`, in order, or only the last `limit` of them."""
