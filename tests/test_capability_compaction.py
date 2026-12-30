@@ -17,6 +17,7 @@ from datetime import timedelta
 from typing import Any, Literal
 
 import pydantic
+import pydantic_core
 import pytest
 
 from pydantic_ai import (
@@ -25,11 +26,13 @@ from pydantic_ai import (
     AgentStreamEvent,
     BinaryContent,
     CapabilityInstructionSource,
+    CapabilityPartRestoredEvent,
     CompactionEndEvent,
     CompactionPart,
     CompactionRecord,
     CompactionStartEvent,
     CompactionSurvival,
+    EnqueuedMessagesEvent,
     InstructionId,
     ModelMessage,
     ModelRequest,
@@ -43,6 +46,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
     _agent_graph,
+    _enqueue,
     capture_run_messages,
 )
 from pydantic_ai._compaction_requests import RequestedCompaction
@@ -76,6 +80,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.messages import (
+    CAPABILITY_PART_TYPES,
     Authority,
     CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
@@ -92,6 +97,8 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     OperatorSource,
     ToolAvailabilityDeltaEvent,
+    UnknownCapabilityPart,
+    post_compaction_window,
     sanitize_messages,
 )
 from pydantic_ai.models import CompletedStreamedResponse, ModelRequestContext, ModelRequestParameters, StreamedResponse
@@ -107,13 +114,13 @@ from ._inline_snapshot import snapshot
 from .batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
 from .conftest import IsDatetime, IsInstance, IsStr, conversation_view, try_import
 from .continuation_utils import ScriptedContinuationModel, scripted_response
-from .function_model_prefix import COMPACTION_REWRITES_HISTORY
+from .function_model_prefix import COMPACTION_REWRITES_HISTORY, HOOK_REWRITES_REQUEST
 from .gated_calls import gate_tool
 
 with try_import() as ui_adapters_available:
-    from pydantic_ai.ui.ag_ui import AGUIAdapter
+    from pydantic_ai.ui.ag_ui import AGUIAdapter, AGUIEventStream
     from pydantic_ai.ui.ag_ui._utils import ENCRYPTED_VALUE_VERSION, detect_ag_ui_version, parse_ag_ui_version
-    from pydantic_ai.ui.vercel_ai import VercelAIAdapter
+    from pydantic_ai.ui.vercel_ai import VercelAIAdapter, VercelAIEventStream
 
 COMPACTION_USAGE = RequestUsage(input_tokens=1000, output_tokens=50)
 
@@ -4918,3 +4925,1550 @@ async def test_a_history_stored_without_run_id_restores_the_latest_part():
 
     assert _capability_contents(_after_the_compaction(result.all_messages())) == ['a v2']
     assert 'a v2' in repr(_after_the_compaction(provider.sent[resumed]))
+
+
+def _surviving_history() -> list[ModelMessage]:
+    """Two revisions of board `a`, one of board `b`, an expired run-scoped part, and a non-surviving note."""
+    return [
+        ModelRequest(
+            parts=[
+                UserPromptPart('one'),
+                _board('a', 'a v1'),
+                _LoadedFilesPart(content='expired run files', source=OperatorSource()),
+                _NotePart(content='plain note', source=OperatorSource()),
+            ],
+            run_id='past',
+        ),
+        ModelResponse(parts=[TextPart('ok')], run_id='past'),
+        ModelRequest(
+            parts=[
+                UserPromptPart('two'),
+                _board('a', 'a v2'),
+                _board('b', 'b v1'),
+            ],
+            run_id='past',
+        ),
+        ModelResponse(parts=[TextPart('ok')], run_id='past'),
+    ]
+
+
+def _snapshot_capability_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
+    """The capability parts active in the post-compaction window of `messages`."""
+    return [
+        part
+        for message in post_compaction_window(messages)
+        for part in message.parts
+        if isinstance(part, CapabilityPart)
+    ]
+
+
+@dataclass
+class _RecordRestoredEvents(AbstractCapability[Any]):
+    """Records `CapabilityPartRestoredEvent`s via `@on_event`."""
+
+    events: list[CapabilityPartRestoredEvent] = field(default_factory=list[CapabilityPartRestoredEvent])
+
+    @on_event(CapabilityPartRestoredEvent)
+    async def _record(self, ctx: RunContext[Any], event: CapabilityPartRestoredEvent) -> None:
+        self.events.append(event)
+
+
+async def test_restored_parts_emit_stream_events_matching_snapshot_on_hook_compaction() -> None:
+    """Hook compaction emits `CapabilityPartRestoredEvent` matching the snapshot, right after `CompactionEndEvent`."""
+    calls = 0
+    actions: list[int] = []
+
+    def mark(value: int) -> str:
+        actions.append(value)
+        return 'marked'
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ModelResponse(parts=[ToolCallPart('mark', {'value': 7}, tool_call_id='call-mark')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    listener = _RecordRestoredEvents()
+    agent = Agent(
+        _ReplayingFunctionModel(respond),
+        deps_type=type(None),
+        tools=[Tool(mark, name='mark')],
+        capabilities=[RequestOnce(), Summarize(), listener],
+    )
+    async with agent.run_stream_events('three', message_history=_surviving_history(), run_id='current') as stream:
+        events = [event async for event in stream]
+
+    run_result_event = events[-1]
+    assert isinstance(run_result_event, AgentRunResultEvent)
+    deltas: list[AgentStreamEvent] = [event for event in events[:-1] if not isinstance(event, AgentRunResultEvent)]
+
+    restored_events = [event for event in deltas if isinstance(event, CapabilityPartRestoredEvent)]
+    stored = run_result_event.result.all_messages()
+    revived = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(stored))
+    snapshot_parts = _snapshot_capability_parts(stored)
+    revived_parts = _snapshot_capability_parts(revived)
+
+    assert [event.part.model_content() for event in restored_events] == ['a v2', 'b v1']
+    assert [event.part.record_id for event in restored_events] == [part.record_id for part in snapshot_parts]
+    assert [event.part.record_id for event in restored_events] == [part.record_id for part in revived_parts]
+    assert [event.survival_key for event in restored_events] == [
+        ('test_capability_compaction.board', ('a',)),
+        ('test_capability_compaction.board', ('b',)),
+    ]
+    assert all(map(operator.is_, (event.part for event in restored_events), snapshot_parts))
+    assert listener.events == restored_events
+
+    # Ordering: right after `CompactionEndEvent` and before the first model response `PartStartEvent`.
+    kinds = [event.event_kind for event in deltas]
+    end_index = kinds.index('compaction_end')
+    first_part_start = kinds.index('part_start')
+    assert kinds[end_index + 1 : end_index + 3] == ['capability_part_restored', 'capability_part_restored']
+    assert end_index + 2 < first_part_start
+
+    # Serialized stream carries the restored values and excludes superseded/expired/non-surviving ones.
+    dumped = pydantic.TypeAdapter(list[AgentStreamEvent]).dump_json(deltas).decode()
+    assert 'a v2' in dumped and 'b v1' in dumped
+    assert 'a v1' not in dumped and 'expired run files' not in dumped and 'plain note' not in dumped
+
+    # No false inflation of tool or enqueued-message activity counts.
+    assert [event for event in deltas if isinstance(event, EnqueuedMessagesEvent)] == []
+    assert [event.event_kind for event in deltas if event.event_kind == 'function_tool_call'] == ['function_tool_call']
+    assert actions == [7]
+
+
+async def test_restored_parts_emit_stream_events_matching_snapshot_on_in_request_compaction() -> None:
+    """In-request provider compaction emits `CapabilityPartRestoredEvent` once, ahead of load records, matching snapshot."""
+    provider = _InRequestCompaction(then_calls=2)
+    listener = _RecordRestoredEvents()
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster(), listener])
+
+    async with agent.run_stream_events('hi', message_history=_surviving_history(), run_id='current') as stream:
+        events = [event async for event in stream]
+
+    run_result_event = events[-1]
+    assert isinstance(run_result_event, AgentRunResultEvent)
+    deltas: list[AgentStreamEvent] = [event for event in events[:-1] if not isinstance(event, AgentRunResultEvent)]
+
+    restored_events = [event for event in deltas if isinstance(event, CapabilityPartRestoredEvent)]
+    stored = run_result_event.result.all_messages()
+    revived = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(stored))
+    snapshot_parts = _snapshot_capability_parts(stored)
+    revived_parts = _snapshot_capability_parts(revived)
+
+    assert [event.part.model_content() for event in restored_events] == ['a v2', 'b v1']
+    assert [event.part.record_id for event in restored_events] == [part.record_id for part in snapshot_parts]
+    assert [event.part.record_id for event in restored_events] == [part.record_id for part in revived_parts]
+    assert [event.survival_key for event in restored_events] == [
+        ('test_capability_compaction.board', ('a',)),
+        ('test_capability_compaction.board', ('b',)),
+    ]
+    assert all(map(operator.is_, (event.part for event in restored_events), snapshot_parts))
+    assert listener.events == restored_events
+
+    # Ordering: restored parts arrive ahead of `CapabilityLoadDeltaEvent` and `ToolAvailabilityDeltaEvent`,
+    # matching their order on `request.parts`, and are not repeated on the subsequent tool-call step (`then_calls=2`).
+    kinds = [event.event_kind for event in deltas]
+    load_delta_index = kinds.index('capability_load_delta')
+    assert kinds[load_delta_index - 2 : load_delta_index + 2] == [
+        'capability_part_restored',
+        'capability_part_restored',
+        'capability_load_delta',
+        'tool_availability_delta',
+    ]
+    assert kinds.count('capability_part_restored') == 2
+    assert kinds.count('capability_load_delta') == 1
+    assert [event for event in deltas if isinstance(event, EnqueuedMessagesEvent)] == []
+
+
+async def test_resuming_on_in_request_compaction_emits_restored_part_events() -> None:
+    """Run 1 ending on a compaction response emits no restore event; Run 2 emits it on the resuming request."""
+    provider = _InRequestCompaction(answers=True, then_calls=0)
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
+    before: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('before'), _board('a', 'a v1'), _board('a', 'a v2')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+
+    async with agent.run_stream_events('hi', message_history=before) as stream1:
+        events1 = [event async for event in stream1]
+    result1 = events1[-1]
+    assert isinstance(result1, AgentRunResultEvent)
+    assert [event for event in events1[:-1] if isinstance(event, CapabilityPartRestoredEvent)] == []
+
+    history = result1.result.all_messages()[:6]
+    assert isinstance(history[-1], ModelResponse) and isinstance(history[-1].parts[0], CompactionPart)
+
+    async with agent.run_stream_events('again', message_history=history) as stream2:
+        events2 = [event async for event in stream2]
+    result2 = events2[-1]
+    assert isinstance(result2, AgentRunResultEvent)
+
+    restored_events = [event for event in events2[:-1] if isinstance(event, CapabilityPartRestoredEvent)]
+    snapshot_parts = _snapshot_capability_parts(result2.result.all_messages())
+    assert [event.part.model_content() for event in restored_events] == ['a v2']
+    assert [event.part.record_id for event in restored_events] == [part.record_id for part in snapshot_parts]
+    assert [event.survival_key for event in restored_events] == [('test_capability_compaction.board', ('a',))]
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('mode', ['hook', 'provider'])
+async def test_run_scoped_restored_part_stream_event_carries_origin_run_id_and_expires_in_later_run(
+    mode: Literal['hook', 'provider'],
+) -> None:
+    """Run-scoped parts emit with `origin_run_id` stamped in their owning run and emit nothing once expired."""
+    if mode == 'hook':
+        calls = iter([ToolCallPart('load_files', {}), ToolCallPart('compact_now', {})])
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[next(calls, TextPart('done'))])
+
+        agent = Agent(_ReplayingFunctionModel(respond), deps_type=type(None), capabilities=[Summarize()])
+
+        @agent.tool
+        def load_files(ctx: RunContext[None]) -> str:
+            ctx.enqueue(_board('a', 'a v1'), _LoadedFilesPart(content='files v1', source=OperatorSource()))
+            return 'loaded'
+
+        @agent.tool
+        def compact_now(ctx: RunContext[None]) -> str:
+            ctx.request_compaction()
+            return 'compacting'
+
+        async with agent.run_stream_events('one', run_id='first') as stream1:
+            events1 = [event async for event in stream1]
+        result1 = events1[-1]
+        assert isinstance(result1, AgentRunResultEvent)
+        first_messages = result1.result.all_messages()
+
+        later_agent = Agent(
+            _ReplayingFunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart('done')])),
+            deps_type=type(None),
+            capabilities=[RequestOnce(), Summarize()],
+        )
+        async with later_agent.run_stream_events('two', message_history=first_messages, run_id='second') as stream2:
+            events2 = [event async for event in stream2]
+    else:
+
+        def agent_for(provider: _InRequestCompaction) -> Agent[None, str]:
+            a = Agent(provider.model(), deps_type=type(None), tools=[Tool(_get_forecast, name='get_forecast')])
+
+            @a.tool
+            def load_files(ctx: RunContext[None]) -> str:
+                ctx.enqueue(_board('a', 'a v1'), _LoadedFilesPart(content='files v1', source=OperatorSource()))
+                return 'loaded'
+
+            return a
+
+        first_agent = agent_for(_InRequestCompaction(first_call=ToolCallPart('load_files', {}), then_calls=0))
+        async with first_agent.run_stream_events('one', run_id='first') as stream1:
+            events1 = [event async for event in stream1]
+        result1 = events1[-1]
+        assert isinstance(result1, AgentRunResultEvent)
+        first_messages = result1.result.all_messages()
+
+        later_agent = agent_for(
+            _InRequestCompaction(first_call=ToolCallPart('get_forecast', {'city': 'Oslo'}), then_calls=0)
+        )
+        async with later_agent.run_stream_events('two', message_history=first_messages, run_id='second') as stream2:
+            events2 = [event async for event in stream2]
+
+    result2 = events2[-1]
+    assert isinstance(result2, AgentRunResultEvent)
+
+    restored1 = [event for event in events1[:-1] if isinstance(event, CapabilityPartRestoredEvent)]
+    assert [event.part.model_content() for event in restored1] == ['a v1', 'files v1']
+    assert restored1[0].part.origin_run_id is None
+    assert restored1[1].part.origin_run_id == 'first'
+    assert restored1[1].survival_key == ('test_capability_compaction.loaded_files', ())
+    assert [event.part.record_id for event in restored1] == [
+        part.record_id for part in _snapshot_capability_parts(first_messages)
+    ]
+
+    restored2 = [event for event in events2[:-1] if isinstance(event, CapabilityPartRestoredEvent)]
+    assert [event.part.model_content() for event in restored2] == ['a v1']
+    assert [event.part.record_id for event in restored2] == [
+        part.record_id for part in _snapshot_capability_parts(result2.result.all_messages())
+    ]
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_hook_returning_provider_compaction_response_emits_restored_parts_once() -> None:
+    """A `compact_history` hook returning a provider `ModelResponse(CompactionPart)` emits once, not again next step."""
+    step = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('noop', {}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def native(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(provider_name='openai', provider_details={'encrypted_content': 'gAAA'})
+        return CompactionResult(
+            messages=[ModelResponse(parts=[part], provider_name='openai'), *request.messages[-1:]],
+            part=part,
+            handler='native',
+            kept_from=1,
+        )
+
+    agent = Agent(
+        _ReplayingFunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[RequestOnce(), Returns(native)],
+    )
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'ok'
+
+    async with agent.run_stream_events('three', message_history=_surviving_history(), run_id='current') as stream:
+        events = [event async for event in stream]
+
+    result_event = events[-1]
+    assert isinstance(result_event, AgentRunResultEvent)
+    restored = [event for event in events[:-1] if isinstance(event, CapabilityPartRestoredEvent)]
+    assert [event.part.model_content() for event in restored] == ['a v2', 'b v1']
+    assert [event.part.record_id for event in restored] == [
+        part.record_id for part in _snapshot_capability_parts(result_event.result.all_messages())
+    ]
+
+
+async def test_no_restored_part_events_on_normal_non_compacted_run() -> None:
+    """Negative control: a non-compacted run with surviving parts in history emits zero restore events."""
+    provider = _InRequestCompaction(compacts=False)
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
+
+    async with agent.run_stream_events('hi', message_history=_surviving_history(), run_id='current') as stream:
+        events = [event async for event in stream]
+
+    deltas = events[:-1]
+    assert [event for event in deltas if isinstance(event, CapabilityPartRestoredEvent)] == []
+    assert [event for event in deltas if isinstance(event, EnqueuedMessagesEvent)] == []
+
+
+async def test_no_restored_part_events_when_compaction_drops_no_surviving_parts() -> None:
+    """Negative controls: non-surviving notes, already-kept parts, superseded keys, and cancelled compactions."""
+    model = _ReplayingFunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart('done')]))
+
+    # 1. Only a non-surviving note in history.
+    note_history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('one'), _NotePart(content='just a note', source=OperatorSource())]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    agent_note = Agent(model, capabilities=[RequestOnce(), Summarize()])
+    async with agent_note.run_stream_events('two', message_history=note_history) as stream:
+        events = [event async for event in stream]
+    assert [event for event in events[:-1] if isinstance(event, CapabilityPartRestoredEvent)] == []
+
+    # 2. Compaction hook already keeps the surviving parts.
+    def keep_the_states(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[2:]], part=part, handler='h')
+
+    agent_kept = Agent(model, capabilities=[RequestOnce(), Returns(keep_the_states)])
+    async with agent_kept.run_stream_events('three', message_history=_board_history()) as stream:
+        events = [event async for event in stream]
+    assert [event for event in events[:-1] if isinstance(event, CapabilityPartRestoredEvent)] == []
+
+    # 3. Compaction hook supersedes board `a` with a fresher part: only board `b` emits a restore event.
+    agent_superseded = Agent(model, capabilities=[RequestOnce(), Returns(_supersede_board_a('a fresh'))])
+    async with agent_superseded.run_stream_events('three', message_history=_board_history()) as stream:
+        events = [event async for event in stream]
+    restored = [event for event in events[:-1] if isinstance(event, CapabilityPartRestoredEvent)]
+    assert [event.part.model_content() for event in restored] == ['b v2']
+    assert [event.survival_key for event in restored] == [('test_capability_compaction.board', ('b',))]
+
+    # 4. Cancelled compaction start emits neither `CompactionEndEvent` nor `CapabilityPartRestoredEvent`.
+    agent_cancelled = Agent(model, capabilities=[RequestOnce(), RecordEvents(cancel=True), Summarize()])
+    async with agent_cancelled.run_stream_events('three', message_history=_board_history()) as stream:
+        events = [event async for event in stream]
+    assert [
+        event for event in events[:-1] if isinstance(event, (CompactionEndEvent, CapabilityPartRestoredEvent))
+    ] == []
+
+
+@pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST)
+async def test_in_request_compaction_omits_restored_event_if_processor_drops_part_from_history() -> None:
+    """If a history processor drops a restored part from persistent history, no phantom restore event is emitted."""
+
+    class _StripBoards(AbstractCapability[None]):
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+            stripped: list[ModelMessage] = []
+            for message in messages:
+                if isinstance(message, ModelRequest):
+                    parts = [part for part in message.parts if not isinstance(part, _BoardStatePart)]
+                    stripped.append(replace(message, parts=parts))
+                else:
+                    stripped.append(message)
+            return stripped
+
+    provider = _InRequestCompaction(then_calls=1)
+    agent = Agent(
+        provider.model(),
+        deps_type=type(None),
+        capabilities=[_forecaster(), _StripBoards()],
+    )
+    async with agent.run_stream_events('hi', message_history=_surviving_history(), run_id='current') as stream:
+        events = [event async for event in stream]
+
+    result_event = events[-1]
+    assert isinstance(result_event, AgentRunResultEvent)
+    assert _snapshot_capability_parts(result_event.result.all_messages()) == []
+    assert [event for event in events[:-1] if isinstance(event, CapabilityPartRestoredEvent)] == []
+
+
+def test_capability_part_restored_event_round_trip_known_late_and_unknown() -> None:
+    """`CapabilityPartRestoredEvent` round-trips identically via `TypeAdapter` and `pydantic_core.to_json`."""
+    adapter = pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent)
+    adapter.json_schema()
+
+    board = _board('a', 'a v2')
+    event = CapabilityPartRestoredEvent(part=board)
+    dumped_json = adapter.dump_json(event)
+    assert pydantic_core.to_json(event) == dumped_json
+    assert adapter.validate_json(dumped_json) == event
+    parsed = json.loads(dumped_json)
+    assert parsed['event_kind'] == 'capability_part_restored'
+    assert 'origin_run_id' not in parsed['part']
+    assert 'lifetime' not in parsed['part']['compaction_survival']
+    assert event.survival_key == ('test_capability_compaction.board', ('a',))
+
+    run_scoped = replace(_LoadedFilesPart(content='files v1', source=OperatorSource()), origin_run_id='run-1')
+    run_event = CapabilityPartRestoredEvent(part=run_scoped)
+    run_json = adapter.dump_json(run_event)
+    assert pydantic_core.to_json(run_event) == run_json
+    assert adapter.validate_json(run_json) == run_event
+    assert json.loads(run_json)['part']['origin_run_id'] == 'run-1'
+    assert run_event.survival_key == ('test_capability_compaction.loaded_files', ())
+
+    # Late-registered capability part kind defined after schema & `_SerializesItself` caches are warm.
+    @dataclass(kw_only=True)
+    class _LateRestoredPart(
+        DataCapabilityPart[str],
+        namespace='test_capability_compaction',
+        name='late_restored',
+        tag='late_restored',
+        compaction_survival=CompactionSurvival(keep_latest_by=('slot',)),
+    ):
+        slot: str
+
+    try:
+        late_event = CapabilityPartRestoredEvent(
+            part=_LateRestoredPart(slot='s1', content='late', source=OperatorSource())
+        )
+        late_json = adapter.dump_json(late_event)
+        assert pydantic_core.to_json(late_event) == late_json
+        assert adapter.validate_json(late_json) == late_event
+        assert late_event.survival_key == ('test_capability_compaction.late_restored', ('s1',))
+    finally:
+        CAPABILITY_PART_TYPES.pop('test_capability_compaction.late_restored', None)
+
+    # Unknown capability part degrades to `UnknownCapabilityPart`, preserves `survival_key`, and re-flattens on dump.
+    unknown_wire = json.loads(late_json)
+    unknown_wire['part']['kind'] = 'elsewhere.late_restored'
+    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.late_restored'"):
+        unknown_event = adapter.validate_python(unknown_wire)
+    assert isinstance(unknown_event, CapabilityPartRestoredEvent)
+    assert isinstance(unknown_event.part, UnknownCapabilityPart)
+    assert unknown_event.survival_key == ('elsewhere.late_restored', ('s1',))
+    unknown_json = adapter.dump_json(unknown_event)
+    assert pydantic_core.to_json(unknown_event) == unknown_json
+    assert json.loads(unknown_json)['part']['slot'] == 's1'
+    assert 'data' not in json.loads(unknown_json)['part']
+
+
+@pytest.mark.skipif(not ui_adapters_available(), reason='UI adapter dependencies not installed')
+async def test_capability_part_restored_event_emits_no_client_ui_activities() -> None:
+    """Server-side `CapabilityPartRestoredEvent` emits no AG-UI activity or Vercel AI chunk to clients."""
+    event = CapabilityPartRestoredEvent(part=_board('a', 'server-only-state'))
+
+    ag_ui_stream = AGUIEventStream(ag_ui_version='0.1.19')
+    ag_ui_events = [e async for e in ag_ui_stream.handle_event(event)]
+    assert ag_ui_events == []
+
+    vercel_stream = VercelAIEventStream(sdk_version=6)
+    vercel_chunks = [c async for c in vercel_stream.handle_event(event)]
+    assert vercel_chunks == []
+
+
+async def test_compact_history_emits_restored_part_events() -> None:
+    """`agent.compact_history()` emits `CapabilityPartRestoredEvent` matching the compacted snapshot."""
+    seen: list[AgentStreamEvent] = []
+
+    async def collect(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            seen.append(event)
+
+    agent = Agent(TestModel(), capabilities=[Summarize()])
+    compacted = await agent.compact_history(_surviving_history(), event_stream_handler=collect)
+
+    assert [event.event_kind for event in seen] == [
+        'compaction_start',
+        'compaction_end',
+        'capability_part_restored',
+        'capability_part_restored',
+    ]
+    restored = [event for event in seen if isinstance(event, CapabilityPartRestoredEvent)]
+    snapshot_parts = _snapshot_capability_parts(compacted.all_messages())
+    assert [event.part.model_content() for event in restored] == ['a v2', 'b v1']
+    assert [event.part.record_id for event in restored] == [part.record_id for part in snapshot_parts]
+    assert [event.survival_key for event in restored] == [
+        ('test_capability_compaction.board', ('a',)),
+        ('test_capability_compaction.board', ('b',)),
+    ]
+
+
+@pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST)
+async def test_in_request_compaction_restored_event_reflects_history_processor_redaction() -> None:
+    """If `process_history` redacts a restored part in place, the emitted event carries the redacted part."""
+
+    class _RedactBoards(AbstractCapability[None]):
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+            return [
+                replace(
+                    message,
+                    parts=[
+                        replace(part, content='[REDACTED]') if isinstance(part, _BoardStatePart) else part
+                        for part in message.parts
+                    ],
+                )
+                if isinstance(message, ModelRequest)
+                else message
+                for message in messages
+            ]
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('one'), _board('a', 'TOP-SECRET-VALUE')]),
+        ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+    ]
+    agent = Agent(
+        _ReplayingFunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart('done')])),
+        deps_type=type(None),
+        capabilities=[_RedactBoards()],
+    )
+    async with agent.run_stream_events('two', message_history=history) as stream:
+        events = [event async for event in stream]
+
+    result_event = events[-1]
+    assert isinstance(result_event, AgentRunResultEvent)
+    deltas: list[AgentStreamEvent] = [event for event in events if not isinstance(event, AgentRunResultEvent)]
+    restored_events = [event for event in deltas if isinstance(event, CapabilityPartRestoredEvent)]
+    snapshot_parts = _snapshot_capability_parts(result_event.result.all_messages())
+
+    assert [event.part.model_content() for event in restored_events] == ['[REDACTED]']
+    assert [part.model_content() for part in snapshot_parts] == ['[REDACTED]']
+    assert all(map(operator.is_, (event.part for event in restored_events), snapshot_parts))
+    dumped = pydantic.TypeAdapter(list[AgentStreamEvent]).dump_json(deltas).decode()
+    assert 'TOP-SECRET-VALUE' not in dumped
+    assert '[REDACTED]' in dumped
+
+
+@pytest.mark.parametrize('mode', ['cancelled', 'keep_last_request'])
+async def test_compact_history_after_provider_compaction_emits_no_phantom_restored_event(
+    mode: Literal['cancelled', 'keep_last_request'],
+) -> None:
+    """`agent.compact_history()` after a provider compaction maintains stream/snapshot parity with no phantom events."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('one'), _board('a', 'secret-a')]),
+        ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+    ]
+    seen: list[AgentStreamEvent] = []
+
+    async def collect(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            seen.append(event)
+
+    def keep_last_request(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[-1:]], part=part, handler='h')
+
+    capabilities: list[AbstractCapability[Any]] = (
+        [RecordEvents(cancel=True), Summarize()] if mode == 'cancelled' else [Returns(keep_last_request)]
+    )
+    agent = Agent(TestModel(), capabilities=capabilities)
+    compacted = await agent.compact_history(history, event_stream_handler=collect)
+
+    snapshot_parts = _snapshot_capability_parts(compacted.all_messages())
+    restored_events = [event for event in seen if isinstance(event, CapabilityPartRestoredEvent)]
+    if mode == 'cancelled':
+        assert [event.event_kind for event in seen] == ['compaction_start']
+        assert snapshot_parts == []
+    else:
+        assert [event.event_kind for event in seen] == [
+            'compaction_start',
+            'compaction_end',
+            'capability_part_restored',
+        ]
+        assert [event.part.model_content() for event in restored_events] == ['secret-a']
+        assert [part.model_content() for part in snapshot_parts] == ['secret-a']
+        assert all(map(operator.is_, (event.part for event in restored_events), snapshot_parts))
+
+
+@pytest.mark.parametrize('mode', ['copied', 'superseded'])
+async def test_compact_history_after_provider_compaction_emits_deferred_restored_parts_kept_by_hook(
+    mode: Literal['copied', 'superseded'],
+) -> None:
+    """Deferred parts copied from `added_compaction_request` by a hook emit once; superseded ones do not."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('one'), _board('a', 'before-a'), _board('b', 'before-b')]),
+        ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+    ]
+    seen: list[AgentStreamEvent] = []
+
+    async def collect(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            seen.append(event)
+
+    def copy_from_added(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        last = request.messages[-1]
+        assert isinstance(last, ModelRequest)
+        copied = [p for p in last.parts if isinstance(p, _BoardStatePart)]
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), ModelRequest(parts=copied), last],
+            part=part,
+            handler='copy_pins',
+        )
+
+    def supersede_a(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        fresh_a = _board('a', 'fresh-a')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), ModelRequest(parts=[fresh_a]), request.messages[-1]],
+            part=part,
+            handler='supersede',
+        )
+
+    builder = copy_from_added if mode == 'copied' else supersede_a
+    compacted = await Agent(TestModel(), capabilities=[Returns(builder)]).compact_history(
+        history, event_stream_handler=collect
+    )
+
+    snapshot_parts = _snapshot_capability_parts(compacted.all_messages())
+    restored_events = [event for event in seen if isinstance(event, CapabilityPartRestoredEvent)]
+    if mode == 'copied':
+        assert [event.event_kind for event in seen] == [
+            'compaction_start',
+            'compaction_end',
+            'capability_part_restored',
+            'capability_part_restored',
+        ]
+        assert [event.part.model_content() for event in restored_events] == ['before-a', 'before-b']
+        assert [part.model_content() for part in snapshot_parts] == ['before-a', 'before-b']
+        assert all(map(operator.is_, (event.part for event in restored_events), snapshot_parts))
+    else:
+        assert [event.event_kind for event in seen] == [
+            'compaction_start',
+            'compaction_end',
+            'capability_part_restored',
+        ]
+        assert [event.part.model_content() for event in restored_events] == ['before-b']
+        by_id = {part.record_id: part for part in snapshot_parts}
+        assert restored_events[0].part is by_id[restored_events[0].part.record_id]
+        assert [part.model_content() for part in snapshot_parts] == ['before-b', 'fresh-a']
+
+
+@pytest.mark.parametrize('mode', ['summarize', 'summarize_no_timestamp', 'cancel'])
+async def test_compact_history_after_provider_compaction_tracks_process_history_redaction(
+    mode: Literal['summarize', 'summarize_no_timestamp', 'cancel'],
+) -> None:
+    """In-place `process_history` replacement of `added_compaction_request` preserves redaction and cleanup parity."""
+
+    class _RedactBoards(AbstractCapability[None]):
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+            redacted: list[ModelMessage] = []
+            for message in messages:
+                if isinstance(message, ModelRequest):
+                    parts = [
+                        replace(part, content=f'[REDACTED:{part.board}]') if isinstance(part, _BoardStatePart) else part
+                        for part in message.parts
+                    ]
+                    redacted.append(
+                        ModelRequest(parts=parts) if mode == 'summarize_no_timestamp' else replace(message, parts=parts)
+                    )
+                else:
+                    redacted.append(message)
+            return redacted
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('one'), _board('a', 'SECRET-A')]),
+        ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+    ]
+    seen: list[AgentStreamEvent] = []
+
+    async def collect(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            seen.append(event)
+
+    def keep_last_request(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[-1:]], part=part, handler='h')
+
+    capabilities: list[AbstractCapability[None]] = [_RedactBoards(), Returns(keep_last_request)]
+    if mode == 'cancel':
+        capabilities.insert(1, RecordEvents(cancel=True))
+
+    compacted = await Agent(TestModel(), deps_type=type(None), capabilities=capabilities).compact_history(
+        history, event_stream_handler=collect
+    )
+
+    snapshot_parts = _snapshot_capability_parts(compacted.all_messages())
+    restored_events = [event for event in seen if isinstance(event, CapabilityPartRestoredEvent)]
+    assert len(compacted.all_messages()) == 2
+    if mode == 'cancel':
+        assert [event.event_kind for event in seen] == ['compaction_start']
+        assert restored_events == []
+        assert snapshot_parts == []
+    else:
+        assert [event.event_kind for event in seen] == [
+            'compaction_start',
+            'compaction_end',
+            'capability_part_restored',
+        ]
+        assert [event.part.model_content() for event in restored_events] == ['[REDACTED:a]']
+        assert [part.model_content() for part in snapshot_parts] == ['[REDACTED:a]']
+        assert all(map(operator.is_, (event.part for event in restored_events), snapshot_parts))
+        [record] = compacted.compactions
+        assert record.messages_before == 2
+        assert record.messages_after == 2
+        dumped = pydantic.TypeAdapter(list[AgentStreamEvent]).dump_json(seen).decode()
+        assert 'SECRET-A' not in dumped
+        assert '[REDACTED:a]' in dumped
+
+
+def _redact_board_requests(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    return [
+        replace(
+            message,
+            parts=[
+                replace(part, content=f'[REDACTED:{part.board}]') if isinstance(part, _BoardStatePart) else part
+                for part in message.parts
+            ],
+        )
+        if isinstance(message, ModelRequest)
+        else message
+        for message in messages
+    ]
+
+
+@pytest.mark.parametrize('placement', ['append', 'before_prompt'])
+@pytest.mark.parametrize('cancel', [True, False])
+async def test_compact_history_tracks_process_history_redaction_after_before_run_enqueue(
+    placement: Literal['append', 'before_prompt'], cancel: bool
+) -> None:
+    """Draining a `before_run` enqueue ahead of an in-place `process_history` redactor keeps tracking `added_compaction_request`."""
+
+    class _EnqueueBeforeRun(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            content: str | _NotePart = (
+                _NotePart(content='before prompt', source=OperatorSource())
+                if placement == 'before_prompt'
+                else 'system reminder'
+            )
+            ctx.enqueue(content, priority='asap', placement=placement)
+
+    class _RedactBoards(AbstractCapability[None]):
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+            return _redact_board_requests(messages)
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('one'), _board('a', 'SECRET-A')]),
+        ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+    ]
+    seen: list[AgentStreamEvent] = []
+
+    async def collect(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            seen.append(event)
+
+    def keep_last_two(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='h')
+
+    capabilities: list[AbstractCapability[None]] = [_EnqueueBeforeRun(), _RedactBoards(), Returns(keep_last_two)]
+    if cancel:
+        capabilities.insert(2, RecordEvents(cancel=True))
+
+    compacted = await Agent(TestModel(), deps_type=type(None), capabilities=capabilities).compact_history(
+        history, event_stream_handler=collect
+    )
+
+    snapshot_parts = _snapshot_capability_parts(compacted.all_messages())
+    board_snapshots = [part for part in snapshot_parts if isinstance(part, _BoardStatePart)]
+    restored_events = [event for event in seen if isinstance(event, CapabilityPartRestoredEvent)]
+    assert len(compacted.all_messages()) == 3
+    if cancel:
+        assert [event.event_kind for event in seen] == ['enqueued_messages', 'compaction_start']
+        assert restored_events == []
+        assert board_snapshots == []
+    else:
+        assert [event.event_kind for event in seen] == [
+            'enqueued_messages',
+            'compaction_start',
+            'compaction_end',
+            'capability_part_restored',
+        ]
+        assert [event.part.model_content() for event in restored_events] == ['[REDACTED:a]']
+        assert [part.model_content() for part in board_snapshots] == ['[REDACTED:a]']
+        assert restored_events[0].part is board_snapshots[0]
+        [record] = compacted.compactions
+        assert (record.messages_before, record.messages_after) == (3, 3)
+
+
+@pytest.mark.parametrize('via_hooks', [False, True])
+@pytest.mark.parametrize('cancel', [True, False])
+async def test_compact_history_tracks_redaction_after_earlier_process_history_trim(
+    via_hooks: bool, cancel: bool
+) -> None:
+    """An earlier `process_history` changing `len(history)` refreshes tracking before an in-place redactor runs."""
+
+    class _DropOld(AbstractCapability[None]):
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+            return messages[2:]
+
+    class _RedactBoards(AbstractCapability[None]):
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+            return _redact_board_requests(messages)
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('drop-1')]),
+        ModelResponse(parts=[TextPart('drop-2')]),
+        ModelRequest(parts=[UserPromptPart('keep-1'), _board('a', 'SECRET-A')]),
+        ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+        ModelRequest(parts=[UserPromptPart('keep-2')]),
+        ModelResponse(parts=[TextPart('ok-2')]),
+    ]
+    seen: list[AgentStreamEvent] = []
+
+    async def collect(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            seen.append(event)
+
+    def keep_last_request(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[-1:]], part=part, handler='h')
+
+    if via_hooks:
+        hooks: Hooks[None] = Hooks()
+        hooks.on.process_history(lambda _ctx, messages: messages[2:])
+        hooks.on.process_history(lambda _ctx, messages: _redact_board_requests(messages))
+        processors: list[AbstractCapability[None]] = [hooks]
+    else:
+        processors = [_DropOld(), _RedactBoards()]
+    capabilities: list[AbstractCapability[None]] = [*processors, Returns(keep_last_request)]
+    if cancel:
+        capabilities.insert(len(processors), RecordEvents(cancel=True))
+
+    compacted = await Agent(TestModel(), deps_type=type(None), capabilities=capabilities).compact_history(
+        history, event_stream_handler=collect
+    )
+
+    snapshot_parts = _snapshot_capability_parts(compacted.all_messages())
+    restored_events = [event for event in seen if isinstance(event, CapabilityPartRestoredEvent)]
+    if cancel:
+        assert len(compacted.all_messages()) == 4
+        assert [event.event_kind for event in seen] == ['compaction_start']
+        assert restored_events == []
+        assert snapshot_parts == []
+    else:
+        assert len(compacted.all_messages()) == 2
+        assert [event.event_kind for event in seen] == [
+            'compaction_start',
+            'compaction_end',
+            'capability_part_restored',
+        ]
+        assert [event.part.model_content() for event in restored_events] == ['[REDACTED:a]']
+        assert [part.model_content() for part in snapshot_parts] == ['[REDACTED:a]']
+        assert restored_events[0].part is snapshot_parts[0]
+        [record] = compacted.compactions
+        assert (record.messages_before, record.messages_after) == (4, 2)
+
+
+@pytest.mark.parametrize('cancel', [True, False])
+async def test_compact_history_tracks_before_model_request_redaction_after_process_history_enqueue(
+    cancel: bool,
+) -> None:
+    """Draining a `process_history` enqueue in `before_model_request` refreshes tracking before a later redactor."""
+
+    class _EnqueueInProcessHistory(AbstractCapability[None]):
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+            ctx.enqueue('from proc', priority='asap')
+            return messages
+
+    class _RedactInBefore(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.messages[:] = _redact_board_requests(ctx.messages)
+            return request_context
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('one'), _board('a', 'SECRET-A')]),
+        ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+    ]
+    seen: list[AgentStreamEvent] = []
+
+    async def collect(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            seen.append(event)
+
+    def keep_last_two(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='h')
+
+    capabilities: list[AbstractCapability[None]] = [
+        _EnqueueInProcessHistory(),
+        _RedactInBefore(),
+        Returns(keep_last_two),
+    ]
+    if cancel:
+        capabilities.insert(2, RecordEvents(cancel=True))
+
+    compacted = await Agent(TestModel(), deps_type=type(None), capabilities=capabilities).compact_history(
+        history, event_stream_handler=collect
+    )
+
+    snapshot_parts = _snapshot_capability_parts(compacted.all_messages())
+    restored_events = [event for event in seen if isinstance(event, CapabilityPartRestoredEvent)]
+    assert len(compacted.all_messages()) == 3
+    if cancel:
+        assert [event.event_kind for event in seen] == ['enqueued_messages', 'compaction_start']
+        assert restored_events == []
+        assert snapshot_parts == []
+    else:
+        assert [event.event_kind for event in seen] == [
+            'enqueued_messages',
+            'compaction_start',
+            'compaction_end',
+            'capability_part_restored',
+        ]
+        assert [event.part.model_content() for event in restored_events] == ['[REDACTED:a]']
+        assert [part.model_content() for part in snapshot_parts] == ['[REDACTED:a]']
+        assert restored_events[0].part is snapshot_parts[0]
+        [record] = compacted.compactions
+        assert (record.messages_before, record.messages_after) == (3, 3)
+
+
+async def test_compact_history_tracks_prepare_model_request_redaction_after_length_change() -> None:
+    """Per-step tracking in `prepare_model_request` (including `Hooks`) follows redaction after a length change."""
+    hooks = Hooks()
+
+    @hooks.on.prepare_model_request
+    async def append_note(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+        ctx.messages.append(ModelRequest(parts=[UserPromptPart('extra')]))
+        return request_context
+
+    @hooks.on.prepare_model_request
+    async def redact_in_place(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+        ctx.messages[:] = _redact_board_requests(ctx.messages)
+        return request_context
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('one'), _board('a', 'SECRET-A')]),
+        ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+    ]
+    seen: list[AgentStreamEvent] = []
+
+    async def collect(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            seen.append(event)
+
+    compacted = await Agent(TestModel(), capabilities=[hooks, RecordEvents(cancel=True), Summarize()]).compact_history(
+        history, event_stream_handler=collect
+    )
+
+    assert len(compacted.all_messages()) == 3
+    assert [event.event_kind for event in seen] == ['compaction_start']
+    assert _snapshot_capability_parts(compacted.all_messages()) == []
+
+
+async def test_compact_history_dropped_added_request_is_not_rebound_to_later_request() -> None:
+    """Once a hook genuinely drops `added_compaction_request`, later appends at the same length do not rebind it."""
+    extra = ModelRequest(parts=[UserPromptPart('real-user-request')])
+
+    class _DropAdded(AbstractCapability[None]):
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+            return messages[:-1]
+
+    class _AppendRealRequest(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.messages.append(extra)
+            request_context.messages = [*request_context.messages, extra]
+            return request_context
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('one'), _board('a', 'val-a')]),
+        ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+        ModelRequest(parts=[UserPromptPart('two')]),
+        ModelResponse(parts=[TextPart('ok-2')]),
+    ]
+    compacted = await Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[_DropAdded(), _AppendRealRequest(), RecordEvents(cancel=True), Summarize()],
+    ).compact_history(history)
+
+    assert len(compacted.all_messages()) == 5
+    assert compacted.all_messages()[-1] is extra
+
+
+@pytest.mark.parametrize('mode', ['kept_before_post_provider', 'kept_before_pre_provider', 'duplicate_record_id'])
+async def test_compact_history_after_provider_compaction_emits_restored_events_in_history_order(
+    mode: Literal['kept_before_post_provider', 'kept_before_pre_provider', 'duplicate_record_id'],
+) -> None:
+    """`CapabilityPartRestoredEvent`s follow `post_compaction_window` history order and dedupe by `record_id`."""
+    if mode == 'kept_before_post_provider':
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('one'), _board('a', 'before-a')]),
+            ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+            ModelRequest(parts=[UserPromptPart('two'), _board('b', 'after-b')]),
+            ModelResponse(parts=[TextPart('ok-2')]),
+        ]
+    else:
+        history = [
+            ModelRequest(parts=[UserPromptPart('one'), _board('a', 'before-a'), _board('b', 'before-b')]),
+            ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+        ]
+
+    seen: list[AgentStreamEvent] = []
+
+    async def collect(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            seen.append(event)
+
+    def compact_with_leading_pin(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        last = request.messages[-1]
+        assert isinstance(last, ModelRequest)
+        pinned = last.parts[1 if mode == 'duplicate_record_id' else 0]
+        if mode == 'duplicate_record_id':
+            return CompactionResult(
+                messages=[ModelRequest(parts=[part, pinned]), ModelRequest(parts=[pinned]), last],
+                part=part,
+                handler='order_test',
+            )
+        return CompactionResult(messages=[ModelRequest(parts=[part, pinned]), last], part=part, handler='order_test')
+
+    compacted = await Agent(TestModel(), capabilities=[Returns(compact_with_leading_pin)]).compact_history(
+        history, event_stream_handler=collect
+    )
+
+    snapshot_parts = _snapshot_capability_parts(compacted.all_messages())
+    restored_events = [event for event in seen if isinstance(event, CapabilityPartRestoredEvent)]
+    assert [event.event_kind for event in seen] == [
+        'compaction_start',
+        'compaction_end',
+        'capability_part_restored',
+        'capability_part_restored',
+    ]
+    if mode == 'kept_before_post_provider':
+        assert [event.part.model_content() for event in restored_events] == ['before-a', 'after-b']
+        assert [part.model_content() for part in snapshot_parts] == ['before-a', 'after-b']
+        assert all(map(operator.is_, (event.part for event in restored_events), snapshot_parts))
+    elif mode == 'kept_before_pre_provider':
+        assert [event.part.model_content() for event in restored_events] == ['before-a', 'before-b']
+        assert [part.model_content() for part in snapshot_parts] == ['before-a', 'before-b']
+        assert all(map(operator.is_, (event.part for event in restored_events), snapshot_parts))
+    else:
+        assert [event.part.model_content() for event in restored_events] == ['before-b', 'before-a']
+        assert [part.model_content() for part in snapshot_parts] == ['before-b', 'before-a', 'before-b']
+        assert restored_events[0].part is snapshot_parts[0]
+        assert restored_events[1].part is snapshot_parts[1]
+
+
+@pytest.mark.parametrize('mode', ['wrapper_override', 'combined_subclass_wrapper', 'dynamic_combined_subclass'])
+@pytest.mark.parametrize('cancel', [True, False])
+async def test_compact_history_tracks_combined_capability_process_history_steps(
+    mode: Literal['wrapper_override', 'combined_subclass_wrapper', 'dynamic_combined_subclass'],
+    cancel: bool,
+) -> None:
+    """`CombinedCapability.process_history` notifies history-step tracking between child capabilities."""
+
+    class _DropOld(AbstractCapability[None]):
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+            return messages[2:]
+
+    class _RedactBoards(AbstractCapability[None]):
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+            return _redact_board_requests(messages)
+
+    class _WrappingProcessor(WrapperCapability[None]):
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+            return await super().process_history(ctx, messages)
+
+    class _CombinedSubclass(CombinedCapability[None]):
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+            return await super().process_history(ctx, messages)
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('drop-1')]),
+        ModelResponse(parts=[TextPart('drop-2')]),
+        ModelRequest(parts=[UserPromptPart('keep-1'), _board('a', 'SECRET-A')]),
+        ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+        ModelRequest(parts=[UserPromptPart('keep-2')]),
+        ModelResponse(parts=[TextPart('ok-2')]),
+    ]
+    seen: list[AgentStreamEvent] = []
+
+    async def collect(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            seen.append(event)
+
+    def keep_last_request(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[-1:]], part=part, handler='h')
+
+    if mode == 'wrapper_override':
+        processor: AbstractCapability[None] = _WrappingProcessor(CombinedCapability([_DropOld(), _RedactBoards()]))
+    elif mode == 'combined_subclass_wrapper':
+        processor = WrapperCapability(_CombinedSubclass([_DropOld(), _RedactBoards()]))
+    else:
+        processor = DynamicCapability(lambda _ctx: _CombinedSubclass([_DropOld(), _RedactBoards()]))
+
+    capabilities: list[AbstractCapability[None]] = [processor, Returns(keep_last_request)]
+    if cancel:
+        capabilities.insert(1, RecordEvents(cancel=True))
+
+    compacted = await Agent(TestModel(), deps_type=type(None), capabilities=capabilities).compact_history(
+        history, event_stream_handler=collect
+    )
+
+    snapshot_parts = _snapshot_capability_parts(compacted.all_messages())
+    restored_events = [event for event in seen if isinstance(event, CapabilityPartRestoredEvent)]
+    if cancel:
+        assert len(compacted.all_messages()) == 4
+        assert [event.event_kind for event in seen] == ['compaction_start']
+        assert restored_events == []
+        assert snapshot_parts == []
+    else:
+        assert len(compacted.all_messages()) == 2
+        assert [event.event_kind for event in seen] == [
+            'compaction_start',
+            'compaction_end',
+            'capability_part_restored',
+        ]
+        assert [event.part.model_content() for event in restored_events] == ['[REDACTED:a]']
+        assert [part.model_content() for part in snapshot_parts] == ['[REDACTED:a]']
+        assert restored_events[0].part is snapshot_parts[0]
+        [record] = compacted.compactions
+        assert (record.messages_before, record.messages_after) == (4, 2)
+
+
+@pytest.mark.parametrize('cancel', [True, False])
+async def test_compact_history_tracks_redaction_after_combined_before_prompt_splice_and_append(
+    cancel: bool,
+) -> None:
+    """Draining a `before_prompt` splice and an `append` in one call preserves tracking for later redactors."""
+    seen_spliced_parts: list[ModelRequestPart] = []
+
+    class _EnqueueSpliceAndAppend(AbstractCapability[None]):
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+            last = messages[-1]
+            assert isinstance(last, ModelRequest)
+            ctx.enqueue(
+                _NotePart(content='before prompt', source=OperatorSource()),
+                priority='asap',
+                placement='before_prompt',
+            )
+            ctx.enqueue('appended reminder', priority='asap', placement='append')
+            return [*messages[:-1], replace(last, parts=[*last.parts, UserPromptPart('synthetic')])]
+
+    class _RedactInBefore(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            spliced_req = ctx.messages[-2]
+            assert isinstance(spliced_req, ModelRequest)
+            seen_spliced_parts.extend(spliced_req.parts)
+            ctx.messages[:] = _redact_board_requests(ctx.messages)
+            return request_context
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('one'), _board('a', 'SECRET-A')]),
+        ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+    ]
+    seen: list[AgentStreamEvent] = []
+
+    async def collect(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            seen.append(event)
+
+    def keep_last_two(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='h')
+
+    capabilities: list[AbstractCapability[None]] = [
+        _EnqueueSpliceAndAppend(),
+        _RedactInBefore(),
+        Returns(keep_last_two),
+    ]
+    if cancel:
+        capabilities.insert(2, RecordEvents(cancel=True))
+
+    compacted = await Agent(TestModel(), deps_type=type(None), capabilities=capabilities).compact_history(
+        history, event_stream_handler=collect
+    )
+
+    assert [part.content for part in seen_spliced_parts if isinstance(part, _NotePart)] == ['before prompt']
+    snapshot_parts = _snapshot_capability_parts(compacted.all_messages())
+    restored_events = [event for event in seen if isinstance(event, CapabilityPartRestoredEvent)]
+    assert len(compacted.all_messages()) == 3
+    if cancel:
+        assert [event.event_kind for event in seen] == ['enqueued_messages', 'enqueued_messages', 'compaction_start']
+        assert restored_events == []
+        assert snapshot_parts == []
+    else:
+        assert [event.event_kind for event in seen] == [
+            'enqueued_messages',
+            'enqueued_messages',
+            'compaction_start',
+            'compaction_end',
+            'capability_part_restored',
+        ]
+        assert [event.part.model_content() for event in restored_events] == ['[REDACTED:a]']
+        assert [part.model_content() for part in snapshot_parts] == ['[REDACTED:a]']
+        assert restored_events[0].part is snapshot_parts[0]
+        [record] = compacted.compactions
+        assert (record.messages_before, record.messages_after) == (3, 3)
+
+
+@pytest.mark.parametrize('with_provider_compaction', [True, False])
+@pytest.mark.parametrize('cancel', [True, False])
+async def test_compact_history_tracks_chained_before_prompt_splices(
+    with_provider_compaction: bool,
+    cancel: bool,
+) -> None:
+    """An in-hook `before_prompt` splice followed by a post-hook `before_prompt` splice stays synchronized."""
+    seen_spliced_notes: list[str] = []
+
+    class _SpliceInProcessHistory(AbstractCapability[None]):
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+            last = messages[-1]
+            assert isinstance(last, ModelRequest)
+            ctx.enqueue(_NotePart(content='bp-1', source=OperatorSource()), priority='asap', placement='before_prompt')
+            return [*messages[:-1], replace(last, parts=[*last.parts, UserPromptPart('synthetic')])]
+
+    class _SpliceInBeforeModelRequest(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.enqueue(_NotePart(content='bp-2', source=OperatorSource()), priority='asap', placement='before_prompt')
+            return request_context
+
+    class _ObservePreparedTail(AbstractCapability[None]):
+        async def prepare_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            tail = ctx.messages[-1]
+            assert isinstance(tail, ModelRequest)
+            seen_spliced_notes.extend(part.content for part in tail.parts if isinstance(part, _NotePart))
+            return request_context
+
+    if with_provider_compaction:
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('one'), _board('a', 'SECRET-A')]),
+            ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+        ]
+    else:
+        history = [
+            ModelRequest(parts=[UserPromptPart('one')]),
+            ModelResponse(parts=[TextPart('ok')]),
+        ]
+    seen: list[AgentStreamEvent] = []
+
+    async def collect(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            seen.append(event)
+
+    def keep_last_request(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[-1:]], part=part, handler='h')
+
+    capabilities: list[AbstractCapability[None]] = [
+        _SpliceInProcessHistory(),
+        _SpliceInBeforeModelRequest(),
+        _ObservePreparedTail(),
+        Returns(keep_last_request),
+    ]
+    if cancel:
+        capabilities.insert(3, RecordEvents(cancel=True))
+
+    compacted = await Agent(TestModel(), deps_type=type(None), capabilities=capabilities).compact_history(
+        history, event_stream_handler=collect
+    )
+
+    assert seen_spliced_notes == ['bp-1', 'bp-2']
+    snapshot_parts = _snapshot_capability_parts(compacted.all_messages())
+    restored_events = [event for event in seen if isinstance(event, CapabilityPartRestoredEvent)]
+    if cancel:
+        assert len(compacted.all_messages()) == 2
+        assert compacted.all_messages() == history
+        assert [event.event_kind for event in seen] == ['enqueued_messages', 'enqueued_messages', 'compaction_start']
+        assert restored_events == []
+        assert snapshot_parts == []
+    elif with_provider_compaction:
+        assert len(compacted.all_messages()) == 2
+        assert [event.event_kind for event in seen] == [
+            'enqueued_messages',
+            'enqueued_messages',
+            'compaction_start',
+            'compaction_end',
+            'capability_part_restored',
+        ]
+        assert [event.part.model_content() for event in restored_events] == ['SECRET-A']
+        assert [part.model_content() for part in snapshot_parts] == ['SECRET-A']
+        assert restored_events[0].part is snapshot_parts[0]
+        [record] = compacted.compactions
+        assert (record.messages_before, record.messages_after) == (2, 2)
+    else:
+        assert len(compacted.all_messages()) == 1
+        assert [event.event_kind for event in seen] == [
+            'enqueued_messages',
+            'enqueued_messages',
+            'compaction_start',
+            'compaction_end',
+        ]
+        assert restored_events == []
+        assert snapshot_parts == []
+        [record] = compacted.compactions
+        assert (record.messages_before, record.messages_after) == (2, 1)
+
+
+def _make_nested_helper_agent(*, fail_on_second_hook: bool = False) -> Agent[None, str]:
+    """Helper agent whose `Hooks.process_history` runs inside an outer `compact_history()` hook."""
+    inner_hooks = Hooks()
+
+    @inner_hooks.on.process_history
+    async def inner_passthrough(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+        return list(messages)
+
+    if fail_on_second_hook:
+
+        @inner_hooks.on.process_history
+        async def inner_fail(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+            raise RuntimeError('helper failed')
+
+    return Agent(TestModel(), capabilities=[inner_hooks, Summarize()])
+
+
+def _build_nested_isolation_case(
+    mode: Literal['hooks_helper', 'combined_helper', 'failing_helper_before_redact', 'nested_request_tailed_compact'],
+) -> tuple[list[ModelMessage], AbstractCapability[None]]:
+    """Build `(history, processor)` for nested-run tracker isolation tests."""
+    helper = _make_nested_helper_agent(fail_on_second_hook=mode == 'failing_helper_before_redact')
+
+    async def run_nested() -> None:
+        if mode == 'nested_request_tailed_compact':
+            await helper.compact_history([ModelRequest(parts=[UserPromptPart('inner')])])
+        else:
+            await helper.run('classify')
+
+    class _DropOld(AbstractCapability[None]):
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+            return messages[2:]
+
+    class _WrappingProcessor(WrapperCapability[None]):
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+            return await super().process_history(ctx, messages)
+
+    class _CombinedHelperThenRedact(AbstractCapability[None]):
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+            await run_nested()
+            return _redact_board_requests(messages)
+
+    class _CatchFailingHelperThenRedact(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            with pytest.raises(RuntimeError, match='helper failed'):
+                await run_nested()
+            ctx.messages[:] = _redact_board_requests(ctx.messages)
+            return request_context
+
+    base_history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('keep-1'), _board('a', 'SECRET-A')]),
+        ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+        ModelRequest(parts=[UserPromptPart('keep-2')]),
+        ModelResponse(parts=[TextPart('ok-2')]),
+    ]
+    if mode == 'failing_helper_before_redact':
+        return base_history, _CatchFailingHelperThenRedact()
+
+    prefixed_history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('drop-1')]),
+        ModelResponse(parts=[TextPart('drop-2')]),
+        *base_history,
+    ]
+    if mode == 'combined_helper':
+        return prefixed_history, _WrappingProcessor(CombinedCapability([_DropOld(), _CombinedHelperThenRedact()]))
+
+    outer_hooks = Hooks[None]()
+
+    @outer_hooks.on.process_history
+    async def drop_old(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages[2:]
+
+    @outer_hooks.on.process_history
+    async def call_nested_then_redact(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+        await run_nested()
+        return _redact_board_requests(messages)
+
+    return prefixed_history, outer_hooks
+
+
+@pytest.mark.parametrize(
+    'mode',
+    ['hooks_helper', 'combined_helper', 'failing_helper_before_redact', 'nested_request_tailed_compact'],
+)
+@pytest.mark.parametrize('cancel', [True, False])
+async def test_compact_history_isolates_tracker_across_nested_runs(
+    mode: Literal['hooks_helper', 'combined_helper', 'failing_helper_before_redact', 'nested_request_tailed_compact'],
+    cancel: bool,
+) -> None:
+    """Nested `agent.run(...)` and request-tailed `compact_history(...)` do not leak into an outer tracker."""
+    history, processor = _build_nested_isolation_case(mode)
+    seen: list[AgentStreamEvent] = []
+
+    async def collect(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            seen.append(event)
+
+    def keep_last_request(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[-1:]], part=part, handler='h')
+
+    capabilities: list[AbstractCapability[None]] = [processor, Returns(keep_last_request)]
+    if cancel:
+        capabilities.insert(1, RecordEvents(cancel=True))
+
+    compacted = await Agent(TestModel(), deps_type=type(None), capabilities=capabilities).compact_history(
+        history, event_stream_handler=collect
+    )
+
+    snapshot_parts = _snapshot_capability_parts(compacted.all_messages())
+    restored_events = [event for event in seen if isinstance(event, CapabilityPartRestoredEvent)]
+    if cancel:
+        assert len(compacted.all_messages()) == 4
+        assert [event.event_kind for event in seen] == ['compaction_start']
+        assert restored_events == []
+        assert snapshot_parts == []
+    else:
+        assert len(compacted.all_messages()) == 2
+        assert [event.event_kind for event in seen] == [
+            'compaction_start',
+            'compaction_end',
+            'capability_part_restored',
+        ]
+        assert [event.part.model_content() for event in restored_events] == ['[REDACTED:a]']
+        assert [part.model_content() for part in snapshot_parts] == ['[REDACTED:a]']
+        assert restored_events[0].part is snapshot_parts[0]
+        [record] = compacted.compactions
+        assert (record.messages_before, record.messages_after) == (4, 2)
+
+
+@pytest.mark.parametrize('with_provider_compaction', [True, False])
+@pytest.mark.parametrize('cancel', [True, False])
+async def test_compact_history_tracks_redaction_before_screening_plain_append(
+    with_provider_compaction: bool,
+    cancel: bool,
+) -> None:
+    """In-place replacement before `deliver_before_screening` with a plain `'asap'` append stays synchronized."""
+
+    class _EnqueuePlainAsap(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.enqueue('appended-note')
+            return request_context
+
+    class _RedactAndDeliverBeforeScreening(AbstractCapability[None]):
+        @property
+        def _screens_request_input(self) -> bool:
+            return True
+
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if with_provider_compaction:
+                ctx.messages[:] = _redact_board_requests(ctx.messages)
+            else:
+                tail = ctx.messages[-1]
+                assert isinstance(tail, ModelRequest)
+                ctx.messages[-1] = replace(tail, parts=[UserPromptPart('touched')])
+            return _enqueue.deliver_before_screening(ctx, request_context)
+
+    if with_provider_compaction:
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('one'), _board('a', 'SECRET-A')]),
+            ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+            ModelRequest(parts=[UserPromptPart('two')]),
+            ModelResponse(parts=[TextPart('ok-2')]),
+        ]
+    else:
+        history = [
+            ModelRequest(parts=[UserPromptPart('one')]),
+            ModelResponse(parts=[TextPart('ok')]),
+        ]
+    seen: list[AgentStreamEvent] = []
+
+    async def collect(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            seen.append(event)
+
+    def keep_last_two(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='h')
+
+    capabilities: list[AbstractCapability[None]] = [
+        _EnqueuePlainAsap(),
+        _RedactAndDeliverBeforeScreening(),
+        Returns(keep_last_two),
+    ]
+    if cancel:
+        capabilities.insert(2, RecordEvents(cancel=True))
+
+    compacted = await Agent(TestModel(), deps_type=type(None), capabilities=capabilities).compact_history(
+        history, event_stream_handler=collect
+    )
+
+    snapshot_parts = _snapshot_capability_parts(compacted.all_messages())
+    restored_events = [event for event in seen if isinstance(event, CapabilityPartRestoredEvent)]
+    if cancel:
+        expected_prefix = _redact_board_requests(history) if with_provider_compaction else history
+        assert compacted.all_messages()[:-1] == expected_prefix
+        tail = compacted.all_messages()[-1]
+        assert isinstance(tail, ModelRequest)
+        [note_part] = tail.parts
+        assert isinstance(note_part, UserPromptPart)
+        assert note_part.content == 'appended-note'
+        assert [event.event_kind for event in seen] == ['enqueued_messages', 'compaction_start']
+        assert restored_events == []
+        assert snapshot_parts == []
+    elif with_provider_compaction:
+        assert len(compacted.all_messages()) == 3
+        assert [event.event_kind for event in seen] == [
+            'enqueued_messages',
+            'compaction_start',
+            'compaction_end',
+            'capability_part_restored',
+        ]
+        assert [event.part.model_content() for event in restored_events] == ['[REDACTED:a]']
+        assert [part.model_content() for part in snapshot_parts] == ['[REDACTED:a]']
+        assert restored_events[0].part is snapshot_parts[0]
+        [record] = compacted.compactions
+        assert (record.messages_before, record.messages_after) == (5, 3)
+    else:
+        assert len(compacted.all_messages()) == 2
+        assert [event.event_kind for event in seen] == [
+            'enqueued_messages',
+            'compaction_start',
+            'compaction_end',
+        ]
+        assert restored_events == []
+        assert snapshot_parts == []
+        [record] = compacted.compactions
+        assert (record.messages_before, record.messages_after) == (3, 2)

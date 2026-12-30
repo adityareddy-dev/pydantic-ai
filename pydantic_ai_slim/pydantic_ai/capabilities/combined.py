@@ -24,7 +24,7 @@ from pydantic_ai._enqueue import (
     says_the_same,
     snapshot_messages,
 )
-from pydantic_ai._history_mirroring import HistoryMirroringMessages, keep_mirroring
+from pydantic_ai._history_mirroring import HistoryMirroringMessages, keep_mirroring, notify_history_step
 from pydantic_ai._instructions import (
     AgentInstruction,
     AgentInstructions,
@@ -1077,6 +1077,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         for capability in self._dispatch:
             if capability._has_process_history and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 messages = await _process_history_held(capability, cap_ctx, messages)
+                notify_history_step(messages)
         return messages
 
     async def _process_history_step(
@@ -1112,6 +1113,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 request_context = await _request_hook_held(
                     'prepare_model_request', capability, cap_ctx, request_context
                 )
+                notify_history_step()
         return request_context
 
     async def after_model_request(

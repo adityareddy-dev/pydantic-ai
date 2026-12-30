@@ -43,6 +43,7 @@ from pydantic_ai import (
     CapabilityEvent,
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
+    CapabilityPartRestoredEvent,
     CompactionPart,
     CustomEvent,
     ExternalToolset,
@@ -1849,6 +1850,111 @@ async def test_prefect_flow_retry_after_the_rejection_dispatch_appears_replays_t
     assert [kind for kind in handled if not kind.startswith('part_') and kind != 'final_result'] == snapshot(
         ['function_tool_call', 'function_tool_result', 'model_response_rejected']
     )
+
+
+@dataclass(kw_only=True)
+class _PrefectRestoredNotePart(
+    DataCapabilityPart[str],
+    namespace='test_prefect',
+    name='restored_note',
+    tag='restored_note',
+    compaction_survival=CompactionSurvival(keep_latest_by=('slot',)),
+):
+    slot: str
+
+
+async def _look_up_then_answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+    """Call `look_up_opening_hours` once, then answer."""
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        yield ANSWER
+    else:
+        yield {0: DeltaToolCall(name='look_up_opening_hours', json_args='{}', tool_call_id='look_up')}
+
+
+async def test_prefect_flow_retry_after_the_restored_part_dispatch_appears_replays_the_later_event_handlers(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A flow first run by a release that didn't dispatch `CapabilityPartRestoredEvent` replays its later events.
+
+    The restored-part event counts on its own sequence key, so it doesn't shift the shared event counter that the
+    later events' task keys carry. On the retry the restored-part event reaches the handler for the first time, and
+    the compaction and tool events around it replay their recorded handler runs instead of running the handler again.
+    """
+    handled: list[str] = []
+
+    async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            handled.append(event.event_kind)
+
+    class _CompactOnce(AbstractCapability[object]):
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if ctx.run_step == 1:
+                ctx.request_compaction(reason='threshold')
+            return request_context
+
+        async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
+            part = CompactionPart(content='summary')
+            return CompactionResult(messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='s')
+
+    agent = Agent(
+        FunctionModel(stream_function=_look_up_then_answer),
+        name='restored_part_upgrade_replay_agent',
+        capabilities=[_CompactOnce(), PrefectDurability[object](event_stream_handler=handler)],
+    )
+
+    @agent.tool_plain
+    def look_up_opening_hours() -> str:
+        return '9 am'
+
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('one', timestamp=datetime(2026, 1, 1, tzinfo=UTC)),
+                _PrefectRestoredNotePart(
+                    slot='a',
+                    content='surviving note',
+                    source=OperatorSource(),
+                    record_id='prefect-restored-1',
+                    timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                ),
+            ],
+            timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        ),
+        ModelResponse(parts=[TextPart('ok')], timestamp=datetime(2026, 1, 1, tzinfo=UTC)),
+    ]
+
+    dispatch = PrefectDurability._dispatch_event_stream_event  # pyright: ignore[reportPrivateUsage]
+    attempts = 0
+
+    async def dispatch_as_released_before_the_event(
+        self: PrefectDurability[object], ctx: RunContext[object], event: AgentStreamEvent
+    ) -> None:
+        if attempts == 1 and isinstance(event, CapabilityPartRestoredEvent):
+            return
+        await dispatch(self, ctx, event)
+
+    monkeypatch.setattr(PrefectDurability, '_dispatch_event_stream_event', dispatch_as_released_before_the_event)
+
+    @flow(retries=1, name='test_prefect_flow_retry_after_the_restored_part_dispatch_appears')
+    async def upgraded_between_attempts() -> str:
+        nonlocal attempts
+        attempts += 1
+        result = await agent.run('When does the store open?', message_history=history)
+        if attempts == 1:
+            raise RuntimeError('retried by the upgraded release')
+        return result.output
+
+    assert await upgraded_between_attempts() == ANSWER
+    assert attempts == 2
+    assert [kind for kind in handled if not kind.startswith('part_') and kind != 'final_result'] == [
+        'compaction_start',
+        'compaction_end',
+        'function_tool_call',
+        'function_tool_result',
+        'capability_part_restored',
+    ]
 
 
 async def test_prefect_flow_retry_past_a_cut_short_stream_replays_the_rejection_handler(

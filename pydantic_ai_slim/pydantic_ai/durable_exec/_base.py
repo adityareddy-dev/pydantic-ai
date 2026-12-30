@@ -71,6 +71,7 @@ from pydantic_ai.external_events import (
 from pydantic_ai.messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     AgentStreamEvent,
+    CapabilityPartRestoredEvent,
     FunctionToolCallEvent,
     ModelRequest,
     ModelResponse,
@@ -403,6 +404,14 @@ REJECTED_EVENT_DISPATCH_PATCH = 'pydantic_ai:rejected_event_dispatch'
 
 The handler runs in a durable unit that a history recorded before the event existed doesn't have, so engines
 with a patch primitive (Temporal, DBOS) dispatch the event only where it is set. The event is yielded either way.
+"""
+
+RESTORED_PART_EVENT_DISPATCH_PATCH = 'pydantic_ai:restored_part_event_dispatch'
+"""Patch ID marking durable histories in which a `CapabilityPartRestoredEvent` is handed to the `event_stream_handler`.
+
+The handler runs in a durable unit that a history recorded before the event existed doesn't have, so engines
+implementing `_patched` (Temporal, DBOS, Hatchet, etc.) dispatch the event only where it is set. The event is
+yielded either way.
 """
 
 RUN_STREAM_DEFERRED_HANDLERS_PATCH = 'pydantic_ai:run_stream_deferred_handlers'
@@ -3429,6 +3438,12 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     async def _dispatch_event_stream_events(self, ctx: RunContext[AgentDepsT], events: list[AgentStreamEvent]) -> None:
         """Deliver a burst of workflow-side events inside one durable unit."""
+        if (
+            len(events) == 1
+            and isinstance(events[0], CapabilityPartRestoredEvent)
+            and not await self._patched(RESTORED_PART_EVENT_DISPATCH_PATCH)
+        ):
+            return
         bound_operation = self._bound_event_operation or self._bind_event_operation(
             self.get_durable_operation_backend()
         )

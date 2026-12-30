@@ -31,7 +31,7 @@ import anyio
 from pydantic import ValidationError
 
 from pydantic_ai import _utils
-from pydantic_ai._history_mirroring import keep_mirroring
+from pydantic_ai._history_mirroring import keep_mirroring, notify_history_step
 from pydantic_ai._run_context import dispatched_immediately
 from pydantic_ai._utils import validate_before_model_request_context
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -1227,6 +1227,7 @@ class Hooks(AbstractCapability[AgentDepsT]):
     async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
         for entry in self._get('process_history'):
             messages = await _call_entry(entry, 'process_history', ctx, messages)
+            notify_history_step(messages)
         return messages
 
     async def before_model_request(
@@ -1245,6 +1246,7 @@ class Hooks(AbstractCapability[AgentDepsT]):
     ) -> ModelRequestContext:
         for entry in self._get('prepare_model_request'):
             request_context = await _call_entry(entry, 'prepare_model_request', ctx, request_context)
+            notify_history_step()
         return request_context
 
     async def after_model_request(

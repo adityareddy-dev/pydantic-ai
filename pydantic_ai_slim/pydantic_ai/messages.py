@@ -11418,6 +11418,36 @@ class CompactionEndEvent(_SerializesItself):
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
+@dataclass(repr=False, kw_only=True)
+class CapabilityPartRestoredEvent(_SerializesItself):
+    """Emitted when a compaction drops a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] with [`compaction_survival`][pydantic_ai.messages.CompactionSurvival] and core adds it back into the post-compaction window.
+
+    Emitted both after a [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history] hook
+    compacts (right after [`CompactionEndEvent`][pydantic_ai.messages.CompactionEndEvent]) and after a provider
+    compacts inside a model request (on the request that follows, ahead of any
+    [`CapabilityLoadDeltaEvent`][pydantic_ai.messages.CapabilityLoadDeltaEvent] records), in the same order the
+    restored parts sit in history.
+
+    Consumers that rebuild active conversation state from the event stream can track restored parts by their
+    stable [`survival_key`][pydantic_ai.messages.CapabilityPartRestoredEvent.survival_key] and
+    [`part.record_id`][pydantic_ai.messages.CapabilityPart.record_id] without treating restoration as a new
+    enqueued message or tool activity.
+    """
+
+    part: CapabilityPart
+    """The surviving capability part restored into the post-compaction window."""
+
+    event_kind: Literal['capability_part_restored'] = 'capability_part_restored'
+    """Event type identifier, used as a discriminator."""
+
+    @property
+    def survival_key(self) -> tuple[str, tuple[object, ...]] | None:
+        """The stable `(kind, key_values)` tuple that keyed this part's survival, or `None` without a policy."""
+        return self.part._compaction_survival_key()  # pyright: ignore[reportPrivateUsage]
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
 CUSTOM_EVENT_TYPES: dict[str, type[CustomEvent]] = _EventRegistry[type['CustomEvent']]()
 """Registry of [`CustomEvent`][pydantic_ai.messages.CustomEvent] subclasses, keyed by their `name`.
 
@@ -11931,6 +11961,7 @@ AgentStreamEvent = Annotated[
     | HandleResponseEvent
     | CompactionStartEvent
     | CompactionEndEvent
+    | CapabilityPartRestoredEvent
     | RealtimeSessionEvent
     | CustomEvent
     | CapabilityEvent,

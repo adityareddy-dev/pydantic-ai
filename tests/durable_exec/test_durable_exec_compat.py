@@ -54,6 +54,7 @@ from pydantic_ai.durable_exec import (
     ToolsetGetToolsId,
     ToolsetValidateToolArgumentsId,
 )
+from pydantic_ai.durable_exec._base import RESTORED_PART_EVENT_DISPATCH_PATCH
 from pydantic_ai.durable_exec._capability_operation import (
     CapabilityOperationResult,
     ModelRequestContextProjection,
@@ -86,6 +87,7 @@ from pydantic_ai.messages import (
     CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
+    CapabilityPartRestoredEvent,
     CompactionEndEvent,
     CompactionPart,
     CompactionRecord,
@@ -1231,6 +1233,7 @@ def test_every_stream_event_and_message_part_round_trips_through_the_json_codec(
             ),
             usage=RequestUsage(input_tokens=100, output_tokens=10),
         ),
+        CapabilityPartRestoredEvent(part=GoldenReportPart(content='report', source=OperatorSource(), label='l')),
         OutputToolCallEvent(part=ToolCallPart('final_result', tool_call_id='output')),
         OutputToolResultEvent(part=ToolReturnPart('final_result', 'done', tool_call_id='output')),
         DeferredToolRequestsEvent(requests=DeferredToolRequests(calls=[ToolCallPart('tool', tool_call_id='call')])),
@@ -2053,3 +2056,31 @@ def test_deferred_tools_from_before_kinds_and_answered_by():
     )
     assert pickle.loads(pickle.dumps(requests)) == requests
     assert pickle.loads(pickle.dumps(results)) == results
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_restored_part_event_dispatch_is_gated_by_replay_patch(patched: bool) -> None:
+    """`BaseDurabilityCapability` gates `CapabilityPartRestoredEvent` handler dispatch on `_patched`."""
+    handled: list[AgentStreamEvent] = []
+    probed: list[str] = []
+
+    async def collect(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            handled.append(event)
+
+    class _PatchedJournalDurability(JournalDurability):
+        async def _patched(self, patch_id: str) -> bool:
+            probed.append(patch_id)
+            return patched
+
+    durability = _PatchedJournalDurability(event_stream_handler=collect)
+    agent = Agent(TestModel(), name='restored_patch_compat', capabilities=[durability])
+    bound = _PatchedJournalDurability.from_agent(agent)
+    assert bound is not None
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    event = CapabilityPartRestoredEvent(part=GoldenReportPart(content='report', source=OperatorSource(), label='l'))
+    await bound._dispatch_event_stream_event(ctx, event)  # pyright: ignore[reportPrivateUsage]
+
+    assert probed == [RESTORED_PART_EVENT_DISPATCH_PATCH]
+    assert handled == ([event] if patched else [])

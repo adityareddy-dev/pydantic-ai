@@ -6220,6 +6220,30 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_compaction_survival_fields"
       ]
     },
+    "CapabilityPartRestoredEvent": {
+      "engines": [
+        "durable_exec",
+        "prefect"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_operation_backend.py::<module>"
+      ]
+    },
+    "CapabilityPartRestoredEvent.event_kind": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent._call_event_stream_handler_activity"
+      ]
+    },
     "CapabilitySource": {
       "engines": [
         "prefect"

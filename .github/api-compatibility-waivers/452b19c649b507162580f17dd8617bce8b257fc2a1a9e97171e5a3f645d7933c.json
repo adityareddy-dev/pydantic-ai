@@ -1,0 +1,5 @@
+{
+  "against": "v2.85.0",
+  "reason": "Adds `CapabilityPartRestoredEvent` to `AgentStreamEvent`, emitted when compaction restores a surviving `CapabilityPart` into the post-compaction window; every existing member is unchanged. The version policy lists new stream events as non-breaking and asks consumers of event streams to code defensively, so code that handles the members it knows keeps working; only an exhaustive `assert_never` over the union sees a new member.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19154"
+}

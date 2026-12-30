@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Iterable
-from typing import TYPE_CHECKING, Self
+from collections.abc import Callable, Generator, Iterable, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Self, TypeAlias
 
 from ._warnings import PydanticAIDeprecationWarning
 from .messages import ModelMessage
@@ -74,6 +76,35 @@ class HistoryMirroringMessages(list[ModelMessage]):
         return self
 
 
+_HistoryStepObserver: TypeAlias = Callable[[Sequence[ModelMessage] | None], None]
+
+_HISTORY_STEP_OBSERVER: ContextVar[_HistoryStepObserver | None] = ContextVar(
+    'pydantic_ai.history_step_observer', default=None
+)
+
+
+@contextmanager
+def observe_history_steps(observer: _HistoryStepObserver | None) -> Generator[None]:
+    """Run `observer` after each capability history step inside this scope, and once on exit.
+
+    Passing `None` suspends any enclosing observer for the duration of the scope.
+    """
+    previous = _HISTORY_STEP_OBSERVER.get()
+    _HISTORY_STEP_OBSERVER.set(observer)
+    try:
+        yield
+    finally:
+        _HISTORY_STEP_OBSERVER.set(previous)
+        if observer is not None:
+            observer(None)
+
+
+def notify_history_step(messages: Sequence[ModelMessage] | None = None) -> None:
+    """Notify the active history-step observer, if any, after a capability step updates history."""
+    if (observer := _HISTORY_STEP_OBSERVER.get()) is not None:
+        observer(messages)
+
+
 def keep_mirroring(previous: list[ModelMessage], request_context: ModelRequestContext) -> None:
     """After a hook replaces the mirroring list, wrap the new one so later hooks' appends still reach history."""
     if isinstance(previous, HistoryMirroringMessages):
@@ -81,3 +112,4 @@ def keep_mirroring(previous: list[ModelMessage], request_context: ModelRequestCo
         history.state.observe(request_context.messages)
         if not isinstance(request_context.messages, HistoryMirroringMessages):
             request_context.messages = HistoryMirroringMessages(request_context.messages, history)
+    notify_history_step()

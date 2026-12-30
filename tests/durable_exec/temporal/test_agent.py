@@ -13,7 +13,7 @@ import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, fields, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -31,6 +31,10 @@ from pydantic_ai import (
     AgentRunResultEvent,
     AgentStreamEvent,
     CancellationToken,
+    CapabilityPartRestoredEvent,
+    CompactionPart,
+    CompactionSurvival,
+    DataCapabilityPart,
     ExternalToolset,
     FinalResultEvent,
     FunctionToolCallEvent,
@@ -42,6 +46,7 @@ from pydantic_ai import (
     ModelResponse,
     ModelResponseRejectedEvent,
     ModelSettings,
+    OperatorSource,
     OutputToolCallEvent,
     OutputToolResultEvent,
     PartDeltaEvent,
@@ -69,6 +74,8 @@ from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import (
     BatchModelRequests,
     Capability,
+    CompactionRequest,
+    CompactionResult,
     Hooks,
     ImageGeneration,
     Instrumentation,
@@ -5005,6 +5012,71 @@ class HookedRejectionDurableAgentWorkflow:
         return result.output
 
 
+@dataclass(kw_only=True)
+class _TemporalRestoredNotePart(
+    DataCapabilityPart[str],
+    namespace='test_temporal_agent',
+    name='restored_note',
+    tag='restored_note',
+    compaction_survival=CompactionSurvival(keep_latest_by=('slot',)),
+):
+    slot: str
+
+
+class _TemporalCompactOnce(AbstractCapability[Any]):
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        ctx.request_compaction(reason='threshold')
+        return request_context
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='s')
+
+
+_restored_part_durable_agent = Agent(
+    FunctionModel(stream_function=answer),
+    name='durability_restored_part_agent',
+    capabilities=[
+        _TemporalCompactOnce(),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, event_stream_handler=_durability_handler),
+    ],
+)
+
+_yielded_restored_parts: list[CapabilityPartRestoredEvent] = []
+"""The restored-part events `_restored_part_durable_agent` yields workflow-side (visible in an unsandboxed worker)."""
+
+
+@_restored_part_durable_agent.on_event(CapabilityPartRestoredEvent)
+async def _record_yielded_restored_part(ctx: RunContext[None], event: CapabilityPartRestoredEvent) -> None:
+    _yielded_restored_parts.append(event)
+
+
+@workflow.defn
+class RestoredPartDurableAgentWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        history: list[ModelMessage] = [
+            ModelRequest(
+                parts=[
+                    UserPromptPart('one', timestamp=datetime(2026, 1, 1, tzinfo=UTC)),
+                    _TemporalRestoredNotePart(
+                        slot='a',
+                        content='surviving note',
+                        source=OperatorSource(),
+                        record_id='temporal-restored-1',
+                        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                    ),
+                ],
+                timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+            ),
+            ModelResponse(parts=[TextPart('ok')], timestamp=datetime(2026, 1, 1, tzinfo=UTC)),
+        ]
+        result = await _restored_part_durable_agent.run(prompt, message_history=history)
+        return result.output
+
+
 _ENQUEUE_GUARD_ERROR = (
     '`ctx.enqueue()` is not supported inside a durable activity: the durable runtime replays '
     "the activity's recorded result without re-running your code, so the enqueued messages "
@@ -5252,6 +5324,57 @@ async def test_temporal_rejected_event_dispatch_is_gated_by_a_patch(
 
     replay = await Replayer(
         workflows=[RejectionDurableAgentWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_temporal_restored_part_event_dispatch_is_gated_by_a_patch(
+    client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    """Only a history with the patch marker hands `CapabilityPartRestoredEvent` to the `event_stream_handler`.
+
+    A history recorded before the patch schedules no handler activity for the restored part, so replaying it under
+    this code must not schedule one either. Faking `workflow.patched` off for this patch stands in for the code
+    before the upgrade, which never called it. The restored-part event is yielded workflow-side either way.
+    """
+    _durability_handler_events.clear()
+    _yielded_restored_parts.clear()
+    if not patched:
+        real_patched = workflow.patched
+
+        def before_the_patch(patch_id: str) -> bool:
+            return patch_id != 'pydantic_ai:restored_part_event_dispatch' and real_patched(patch_id)
+
+        monkeypatch.setattr(workflow, 'patched', before_the_patch)
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[RestoredPartDurableAgentWorkflow],
+        plugins=[AgentPlugin(_restored_part_durable_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            RestoredPartDurableAgentWorkflow.run,
+            args=['When does the store open?'],
+            id=f'{RestoredPartDurableAgentWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == ANSWER
+    monkeypatch.undo()
+
+    assert [event.part.model_content() for event in _yielded_restored_parts] == ['surviving note']
+    handled = [event.event_kind for event, _ in _durability_handler_events]
+    assert ('capability_part_restored' in handled) is patched
+    history = await handle.fetch_history()
+    assert scheduled_activity_types(history).count('agent__durability_restored_part_agent__event_stream_handler') == (
+        2 + int(patched)
+    )
+
+    replay = await Replayer(
+        workflows=[RestoredPartDurableAgentWorkflow],
         plugins=[PydanticAIPlugin()],
         workflow_runner=UnsandboxedWorkflowRunner(),
     ).replay_workflow(history)

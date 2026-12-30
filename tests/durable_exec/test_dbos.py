@@ -34,9 +34,12 @@ from pydantic_ai import (
     CapabilityEvent,
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
+    CapabilityPartRestoredEvent,
     CompactionPart,
     CompactionStartEvent,
+    CompactionSurvival,
     CustomEvent,
+    DataCapabilityPart,
     FinalResultEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
@@ -51,6 +54,7 @@ from pydantic_ai import (
     ModelResponseOrigin,
     ModelResponseRejectedEvent,
     ModelSettings,
+    OperatorSource,
     PartDeltaEvent,
     PartStartEvent,
     PendingModelResponse,
@@ -617,6 +621,87 @@ wrapper_rejection_stream_agent = Agent(
     capabilities=[DBOSDurability(event_stream_handler=_collect_rejection_events), RetryAnnouncements()],
     retries={'output': 0},
 )
+
+
+@dataclass(kw_only=True)
+class _DBOSRestoredNotePart(
+    DataCapabilityPart[str],
+    namespace='test_dbos',
+    name='restored_note',
+    tag='restored_note',
+    compaction_survival=CompactionSurvival(keep_latest_by=('slot',)),
+):
+    slot: str
+
+
+class _DBOSCompactOnce(AbstractCapability[Any]):
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if ctx.run_step == 1:
+            ctx.request_compaction(reason='threshold')
+        return request_context
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='s')
+
+
+async def _dbos_look_up_then_answer(
+    messages: list[ModelMessage], info: AgentInfo
+) -> AsyncIterator[str | DeltaToolCalls]:
+    """Call `_dbos_look_up_opening_hours` once after compaction, then answer."""
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        yield ANSWER
+    else:
+        yield {0: DeltaToolCall(name='_dbos_look_up_opening_hours', json_args='{}', tool_call_id='look_up')}
+
+
+_restored_part_events: list[AgentStreamEvent] = []
+
+
+async def _collect_restored_part_events(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for event in stream:
+        _restored_part_events.append(event)
+
+
+restored_part_stream_agent = Agent(
+    FunctionModel(stream_function=_dbos_look_up_then_answer),
+    name='restored_part_stream_agent',
+    capabilities=[_DBOSCompactOnce(), DBOSDurability(event_stream_handler=_collect_restored_part_events)],
+)
+
+
+@restored_part_stream_agent.tool_plain
+def _dbos_look_up_opening_hours() -> str:
+    return '9 am'
+
+
+_yielded_restored_parts: list[CapabilityPartRestoredEvent] = []
+
+
+@restored_part_stream_agent.on_event(CapabilityPartRestoredEvent)
+async def _record_yielded_restored_part(ctx: RunContext[None], event: CapabilityPartRestoredEvent) -> None:
+    _yielded_restored_parts.append(event)
+
+
+def _restored_part_history() -> list[ModelMessage]:
+    return [
+        ModelRequest(
+            parts=[
+                UserPromptPart('one', timestamp=datetime(2026, 1, 1, tzinfo=UTC)),
+                _DBOSRestoredNotePart(
+                    slot='a',
+                    content='surviving note',
+                    source=OperatorSource(),
+                    record_id='dbos-restored-1',
+                    timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                ),
+            ],
+            timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        ),
+        ModelResponse(parts=[TextPart('ok')], timestamp=datetime(2026, 1, 1, tzinfo=UTC)),
+    ]
 
 
 @pytest.mark.subprocess(
@@ -1187,6 +1272,149 @@ async def test_dbos_workflow_that_recorded_a_rejection_before_the_patch_recovers
     assert handled.count('model_response_rejected') == 1
     # Recovery replays the recorded steps, so neither workflow hands the handler anything again.
     assert [event.event_kind for event in _rejection_events] == handled
+
+
+@pytest.mark.parametrize('patch', ['patched', 'recorded before the patch', 'probe interrupted'])
+async def test_dbos_restored_part_event_dispatch_is_gated_by_a_patch(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
+) -> None:
+    """Only a workflow with the patch marker hands `CapabilityPartRestoredEvent` to the `event_stream_handler`.
+
+    A workflow recorded before the patch has no step for the restored-part event, so recovering it under this code
+    must not start one. Faking `DBOS.patch_async` for this patch stands in for the code before the upgrade, which
+    never called it, and for a probe another step interrupted, which records nothing. The event is yielded either way.
+    """
+    _restored_part_events.clear()
+    _yielded_restored_parts.clear()
+    workflow_id = str(uuid.uuid4())
+    real_patch_async = DBOS.patch_async
+
+    async def before_the_patch(patch_name: str) -> bool:
+        if patch_name == 'pydantic_ai:restored_part_event_dispatch':
+            return False
+        return await real_patch_async(patch_name)
+
+    async def interrupted(patch_name: str) -> bool:
+        if patch_name == 'pydantic_ai:restored_part_event_dispatch':
+            raise DBOSPatchNondeterminismError(workflow_id, patch_name, 'another step started during the probe')
+        return await real_patch_async(patch_name)
+
+    if patch == 'recorded before the patch':
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    elif patch == 'probe interrupted':
+        monkeypatch.setattr(DBOS, 'patch_async', interrupted)
+
+    @DBOS.workflow()
+    async def run_restored_part_workflow() -> str:
+        return (
+            await restored_part_stream_agent.run('When does the store open?', message_history=_restored_part_history())
+        ).output
+
+    with SetWorkflowID(workflow_id):
+        assert await run_restored_part_workflow() == ANSWER
+
+    assert [event.part.model_content() for event in _yielded_restored_parts] == ['surviving note']
+    handled = [event.event_kind for event in _restored_part_events]
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    if patch == 'patched':
+        assert 'capability_part_restored' in handled
+        assert steps == [
+            'DBOS.patch-pydantic_ai:compacted_size',
+            'restored_part_stream_agent__model.request_stream',
+            'restored_part_stream_agent__event_stream_handler',
+            'restored_part_stream_agent__event_stream_handler',
+            'DBOS.patch-pydantic_ai:restored_part_event_dispatch',
+            'restored_part_stream_agent__event_stream_handler',
+            'restored_part_stream_agent__event_stream_handler',
+            'restored_part_stream_agent__event_stream_handler',
+            'restored_part_stream_agent__model.request_stream',
+        ]
+    else:
+        assert 'capability_part_restored' not in handled
+        assert steps == [
+            'DBOS.patch-pydantic_ai:compacted_size',
+            'restored_part_stream_agent__model.request_stream',
+            'restored_part_stream_agent__event_stream_handler',
+            'restored_part_stream_agent__event_stream_handler',
+            'restored_part_stream_agent__event_stream_handler',
+            'restored_part_stream_agent__event_stream_handler',
+            'restored_part_stream_agent__model.request_stream',
+        ]
+
+
+_restored_part_crash_armed = threading.Event()
+
+
+@DBOS.workflow()
+async def _restore_then_crash_workflow() -> str:
+    output = (
+        await restored_part_stream_agent.run('When does the store open?', message_history=_restored_part_history())
+    ).output
+    if _restored_part_crash_armed.is_set():
+        _restored_part_crash_armed.clear()
+        raise _ProcessCrash
+    return output
+
+
+async def test_dbos_workflow_that_recorded_a_restored_part_before_the_patch_recovers(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow that compacted before the patch recovers without a handler step for `CapabilityPartRestoredEvent`.
+
+    Its model request is recorded where the patched code hands the restored part to the handler, so recovery's
+    `DBOS.patch_async` finds that step there and takes the unpatched branch instead of failing on an unexpected
+    step. A workflow started with the patch recovers through its marker, replaying the handler step.
+    """
+    _restored_part_events.clear()
+    real_patch_async = DBOS.patch_async
+
+    async def before_the_patch(patch_name: str) -> bool:
+        if patch_name == 'pydantic_ai:restored_part_event_dispatch':
+            return False
+        return await real_patch_async(patch_name)
+
+    async def start_and_crash() -> str:
+        workflow_id = f'restored-part-recovery-{uuid.uuid4()}'
+        _restored_part_crash_armed.set()
+        with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+            await _restore_then_crash_workflow()
+        return workflow_id
+
+    async def recorded_steps(workflow_id: str) -> list[str]:
+        return [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+
+    monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    unpatched_id = await start_and_crash()
+    monkeypatch.undo()
+    patched_id = await start_and_crash()
+    handled = [event.event_kind for event in _restored_part_events]
+
+    for workflow_id in (unpatched_id, patched_id):
+        handle = await DBOS.resume_workflow_async(workflow_id)
+        assert await handle.get_result() == ANSWER
+
+    assert await recorded_steps(unpatched_id) == [
+        'DBOS.patch-pydantic_ai:compacted_size',
+        'restored_part_stream_agent__model.request_stream',
+        'restored_part_stream_agent__event_stream_handler',
+        'restored_part_stream_agent__event_stream_handler',
+        'restored_part_stream_agent__event_stream_handler',
+        'restored_part_stream_agent__event_stream_handler',
+        'restored_part_stream_agent__model.request_stream',
+    ]
+    assert await recorded_steps(patched_id) == [
+        'DBOS.patch-pydantic_ai:compacted_size',
+        'restored_part_stream_agent__model.request_stream',
+        'restored_part_stream_agent__event_stream_handler',
+        'restored_part_stream_agent__event_stream_handler',
+        'DBOS.patch-pydantic_ai:restored_part_event_dispatch',
+        'restored_part_stream_agent__event_stream_handler',
+        'restored_part_stream_agent__event_stream_handler',
+        'restored_part_stream_agent__event_stream_handler',
+        'restored_part_stream_agent__model.request_stream',
+    ]
+    assert handled.count('capability_part_restored') == 1
+    assert [event.event_kind for event in _restored_part_events] == handled
 
 
 _withdrawn_tool_agent = withdrawn_tool_agent('withdrawn_tool_agent', DBOSDurability())

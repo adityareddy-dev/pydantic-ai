@@ -21,6 +21,7 @@ from ._appended_messages import append_to_history
 from ._capability_parts import demote_operator_lookalike_state, operator_voice_lookalike
 from ._capability_state import CapabilityStateWrite, StateCopies
 from ._framing import resembles_frame
+from ._history_mirroring import notify_history_step
 from ._utils import fill_run_metadata, is_str_dict, stable_capability_id
 from ._uuid import uuid7
 from .exceptions import ModelRetry, UserError
@@ -1158,15 +1159,18 @@ def deliver_asap_messages(
     before_prompt, spliced, appended = _split_drained(ctx, drained, answered_calls, prompt_index)
 
     events: list[EnqueuedMessagesEvent] = []
+    notify_history_step()
     if before_prompt or spliced:
         assert target is not None
         events = _deliver_into_request(ctx, request_context, *target, prompt_index, before_prompt, spliced)
+        notify_history_step()
     for enqueue_id, messages in appended:
         request_context.messages = [*request_context.messages, *messages]
         append_to_history(ctx, *messages)
         # Their state is judged with the request being sent, though it's on its own request (`record_enqueued_state`).
         queue.note_delivered(messages)
         events.append(EnqueuedMessagesEvent(enqueue_id=enqueue_id, messages=tuple(messages)))
+    notify_history_step()
     for event in events:
         ctx._emit_event(event)  # pyright: ignore[reportPrivateUsage]
     return request_context

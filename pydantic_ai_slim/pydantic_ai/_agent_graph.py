@@ -167,7 +167,7 @@ from ._deferred_capabilities import (
 from ._durable_replay import in_replay_scope, replaying
 from ._enqueue import held_part
 from ._genai_prices import best_effort_price, fill_response_cost
-from ._history_mirroring import HistoryMirroringMessages, MirroredHistory
+from ._history_mirroring import HistoryMirroringMessages, MirroredHistory, observe_history_steps
 from ._instructions import (
     LoadedInstructionValues,
     LoweredCapabilities,
@@ -1558,18 +1558,109 @@ def _keeps_unchanged_tail(
     )
 
 
+def _added_capability_parts(
+    before: Sequence[_messages.ModelMessage], after: Sequence[_messages.ModelMessage]
+) -> list[_messages.CapabilityPart]:
+    """The `CapabilityPart`s in requests added to `after` that were not in `before`, in order."""
+    if after is before:
+        return []
+    existing = {id(message) for message in before}
+    return [
+        part
+        for message in after
+        if isinstance(message, _messages.ModelRequest) and id(message) not in existing
+        for part in message.parts
+        if isinstance(part, _messages.CapabilityPart)
+    ]
+
+
+def _identity_index(messages: Sequence[_messages.ModelMessage], target: _messages.ModelMessage) -> int | None:
+    """The index of `target` in `messages` by identity, or `None` when absent."""
+    for index, message in enumerate(messages):
+        if message is target:
+            return index
+    return None
+
+
+class _AddedRequestTracker:
+    """Tracks in-place replacements of `added_compaction_request` across capability steps."""
+
+    def __init__(
+        self,
+        node: ModelRequestNode[Any, Any],
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]],
+        added: _messages.ModelRequest,
+    ) -> None:
+        self._node = node
+        self._ctx = ctx
+        self._history = ctx.state.message_history
+        self._added = added
+        self._staged = added
+        self._position = _identity_index(self._history, added)
+        self._length = len(self._history)
+
+    def __call__(self, messages: Sequence[_messages.ModelMessage] | None = None) -> None:
+        target = self._history if messages is None else messages
+        current = _identity_index(target, self._staged)
+        if (
+            current is None
+            and self._position is not None
+            and len(target) == self._length
+            and isinstance(replacement := target[self._position], _messages.ModelRequest)
+        ):
+            self._staged = replacement
+            current = self._position
+        if messages is None:
+            current = self._commit()
+        self._position = current
+        self._length = len(target)
+
+    def _commit(self) -> int | None:
+        if self._staged is not self._added and (committed := _identity_index(self._history, self._staged)) is not None:
+            self._staged.timestamp = self._staged.timestamp or self._added.timestamp
+            self._ctx.deps.added_compaction_request = self._staged
+            self._ctx.state.appended_messages.replace(self._added, self._staged)
+            self._node.request = self._staged
+            self._added = self._staged
+            return committed
+        self._staged = self._added
+        return _identity_index(self._history, self._added)
+
+
+def _restored_parts_in_window(
+    messages: Sequence[_messages.ModelMessage],
+    candidates: Sequence[_messages.CapabilityPart],
+    *,
+    excluded: _messages.ModelMessage | None = None,
+) -> list[_messages.CapabilityPart]:
+    """The live parts in `messages`' post-compaction window matching `candidates` by `record_id`, in history order."""
+    wanted = {part.record_id for part in candidates}
+    found: list[_messages.CapabilityPart] = []
+    for message in _messages.post_compaction_window(messages):
+        if message is excluded:
+            continue
+        for part in message.parts:
+            if isinstance(part, _messages.CapabilityPart) and part.record_id in wanted:
+                wanted.remove(part.record_id)
+                found.append(part)
+    return found
+
+
 def _keep_capability_loads(
     run_context: RunContext[Any],
     original: list[_messages.ModelMessage],
     compacted: list[_messages.ModelMessage],
     kept_from: int,
-) -> tuple[list[_messages.ModelMessage], int]:
+    *,
+    discarded: _messages.ModelRequest | None = None,
+) -> tuple[list[_messages.ModelMessage], int, list[_messages.CapabilityPart]]:
     """Record again, after the compaction, the deferred capability loads and tool discoveries it dropped.
 
-    Whichever capability compacted. Returns the compacted history with the records, and where its kept messages start
-    now: the records go ahead of them, or, after a provider's compaction response and the requests following it, into
-    them, which ends the kept tail after them. The capability parts that must survive compaction it dropped are added
-    again in the same place (see `CompactionSurvival`).
+    Whichever capability compacted. Returns the compacted history with the records, where its kept messages start
+    now (the records go ahead of them, or, after a provider's compaction response and the requests following it, into
+    them, which ends the kept tail after them), and the surviving capability parts `keep_surviving_parts` added back.
+    The capability parts that must survive compaction it dropped are added again in the same place (see
+    `CompactionSurvival`).
 
     The instructions of a load recorded again are stated with it, and the blocks below `'operator'` authority the
     compaction dropped are stated after it: the step's own were recorded before the attempt compacted, so the request
@@ -1579,7 +1670,11 @@ def _keep_capability_loads(
         original, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(run_context)
     )
     messages = keep_lowered_instructions(original, messages, kept_from=kept_from)
-    messages = keep_surviving_parts(original, messages, kept_from=kept_from, run_id=run_context.run_id)
+    before_surviving = messages
+    messages = keep_surviving_parts(
+        original, messages, kept_from=kept_from, run_id=run_context.run_id, ignored=discarded
+    )
+    restored_parts = _added_capability_parts(before_surviving, messages)
     if messages is not compacted:
         inserted = len(messages) - len(compacted)
         index = next(
@@ -1587,7 +1682,7 @@ def _keep_capability_loads(
             len(compacted),
         )
         kept_from = kept_from + inserted if index <= kept_from else index + inserted
-    return restate_loaded_instructions(original, messages), kept_from
+    return restate_loaded_instructions(original, messages), kept_from, restored_parts
 
 
 def _can_serve(root: AbstractCapability[Any], ctx: RunContext[Any], requested: RequestedCompaction) -> bool:
@@ -4258,6 +4353,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         repr=False, init=False, default_factory=list[_enqueue.CapabilityLoadRecord]
     )
     """The records of the capability loads `RunContext.load_capability` queued, delivered on `request`."""
+    _restored_capability_parts: list[_messages.CapabilityPart] = field(
+        repr=False, init=False, default_factory=list[_messages.CapabilityPart]
+    )
+    """The surviving capability parts restored across an in-request provider compaction onto `request`."""
     last_request_context: ModelRequestContext | None = field(repr=False, init=False, default=None)
     _step_model_settings: StepModelSettings = field(
         repr=False, init=False, default=StepModelSettings(merged=None, layered=None)
@@ -5520,7 +5619,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ctx.state.message_history, self.request, given=self.is_resuming_without_prompt
         )
         self._capability_load_records = _deliver_capability_loads(ctx, self.request)
-        self._capability_load_records = _keep_loaded_state_across_response_compaction(
+        self._capability_load_records, self._restored_capability_parts = _keep_loaded_state_across_response_compaction(
             ctx, self.request, self._capability_load_records
         )
 
@@ -5782,6 +5881,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 _enqueue.recording_hook_enqueues(_enqueue.run_queue(run_context))
                 if holds_outside_enqueues
                 else nullcontext(None) as hook_enqueue_ids,
+                self._track_added_compaction_request(ctx),
             ):
                 # Every capability processes the history before any `before_model_request` runs, so a processor
                 # sees persisted history, never what an earlier capability's hook added for this request only.
@@ -5809,12 +5909,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # request, only what the hooks enqueued themselves: content enqueued from outside while they ran (say, while an
         # input guardrail awaited its verdict) was never screened, so it waits for the next request, whose hooks see it.
         if not _enqueue.resumes_suspended_response(processed_context):
-            processed_context = _enqueue.deliver_asap_messages(
-                run_context, processed_context, enqueue_ids=hook_enqueue_ids
-            )
+            with self._track_added_compaction_request(ctx):
+                processed_context = _enqueue.deliver_asap_messages(
+                    run_context, processed_context, enqueue_ids=hook_enqueue_ids
+                )
         # Content enqueued during a tool call replaces the request it went into with a copy. Keep this node on the
         # copy, so what's recorded on its request below, like the instructions sent, lands in history.
-        self.request = _enqueue.run_queue(run_context).request_in_history(self.request)
+        self._sync_spliced_request(ctx, run_context)
 
         # Preserve the object identity already held by outer wrappers while exposing the final
         # request produced by the before-chain. The lifecycle also continues with this original
@@ -5846,6 +5947,25 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         self.last_request_context = original_request_context
 
         return request_context
+
+    def _track_added_compaction_request(
+        self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
+    ) -> AbstractContextManager[None]:
+        """Follow in-place replacements of `added_compaction_request` across each capability step."""
+        if (added := ctx.deps.added_compaction_request) is None:
+            return observe_history_steps(None)
+        return observe_history_steps(_AddedRequestTracker(self, ctx, added))
+
+    def _sync_spliced_request(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+    ) -> None:
+        """Keep `self.request` (and `added_compaction_request` if it is one) on the copy spliced into history."""
+        previous = self.request
+        self.request = _enqueue.run_queue(run_context).request_in_history(self.request)
+        if ctx.deps.added_compaction_request is previous:
+            ctx.deps.added_compaction_request = self.request
 
     def _without_unloaded_native_tools(
         self, parameters: models.ModelRequestParameters, records: Sequence[_enqueue.CapabilityLoadRecord]
@@ -6384,7 +6504,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         position = next((i for i, m in enumerate(history) if m is resumed), None) if resumed is not None else None
         length = len(history)
         try:
-            processed_context = await root_capability.prepare_model_request(run_context, request_context)
+            with self._track_added_compaction_request(ctx):
+                processed_context = await root_capability.prepare_model_request(run_context, request_context)
         finally:
             # A hook can put another request in the resumed request's place through `ctx.messages`, like the copy
             # `FileUnderstanding` makes to record a description, even on an attempt a later hook retries. Track it, so
@@ -6650,10 +6771,20 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         if result is None:
             return
         kept_from = _check_compaction_result(result, view.messages, standing)
-        committed, committed_kept_from = _keep_capability_loads(
-            run_context, history, view.committed(result.messages, kept_from), kept_from
+        committed, committed_kept_from, restored_parts = _keep_capability_loads(
+            run_context,
+            history,
+            view.committed(result.messages, kept_from),
+            kept_from,
+            discarded=ctx.deps.added_compaction_request,
         )
-        sent, _ = _keep_capability_loads(run_context, view.view, view.sent(result.messages, kept_from), kept_from)
+        sent, _, _ = _keep_capability_loads(
+            run_context,
+            view.view,
+            view.sent(result.messages, kept_from),
+            kept_from,
+            discarded=ctx.deps.added_compaction_request,
+        )
         holder = next(message for message in result.messages if result.part in message.parts)
         _keep_workspace_ref(holder, history)
         if isinstance(holder, _messages.ModelResponse) and all(
@@ -6716,6 +6847,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 usage=result.usage,
             )
         )
+        for restored_part in self._restored_parts_to_emit(ctx, committed, restored_parts):
+            await run_context._publish_event(  # pyright: ignore[reportPrivateUsage]
+                _messages.CapabilityPartRestoredEvent(part=restored_part)
+            )
 
     async def _retry_overflow(
         self,
@@ -6970,13 +7105,29 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
         return await ctx.deps.evaluate_model_selector(lambda _: model, _model_selection_context(ctx))
 
+    def _restored_parts_to_emit(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        committed: Sequence[_messages.ModelMessage],
+        restored_parts: list[_messages.CapabilityPart],
+    ) -> list[_messages.CapabilityPart]:
+        """`restored_parts` plus any deferred parts from `added_compaction_request` that survived into `committed`."""
+        if not self._restored_capability_parts:
+            return restored_parts
+        return _restored_parts_in_window(
+            committed,
+            [*restored_parts, *self._restored_capability_parts],
+            excluded=ctx.deps.added_compaction_request,
+        )
+
     def _emit_capability_load_records(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> None:
-        """Emit the records of the capability loads delivered on `request` as events, once.
+        """Emit the restored surviving parts and capability load records delivered on `request` as events, once.
 
-        A `CapabilityLoadDeltaEvent` for each load, and a `ToolAvailabilityDeltaEvent` for the reveal of
-        its tools.
+        A `CapabilityPartRestoredEvent` for each surviving part restored across an in-request provider compaction,
+        followed by a `CapabilityLoadDeltaEvent` for each load and a `ToolAvailabilityDeltaEvent` for the reveal
+        of its tools — matching their order on `request`.
 
         Emitted after the `before_model_request` hooks, like the deltas the request records itself, so content a hook
         delivers next to a tool's return, ahead of these records in history, comes first in the event stream too. A
@@ -6984,6 +7135,15 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         handler, emits them as it finishes, since the records are in history either way.
         """
         records, self._capability_load_records = self._capability_load_records, []
+        # A `compact_history()` run removes `added_compaction_request` when it ends (`_end_after_compaction`),
+        # so parts staged on it are not persisted there; `_compact_attempt` retains them until a compaction
+        # commits and emits each deferred part that survived into the compacted history.
+        if self._restored_capability_parts and self.request is not ctx.deps.added_compaction_request:
+            restored, self._restored_capability_parts = self._restored_capability_parts, []
+            ctx.state.event_stream_buffer.extend(
+                _messages.CapabilityPartRestoredEvent(part=part)
+                for part in _restored_parts_in_window(ctx.state.message_history, restored)
+            )
         ctx.state.event_stream_buffer.extend(
             _messages.CapabilityLoadDeltaEvent(part=part)
             if isinstance(part, _messages.CapabilityLoadDeltaPart)
@@ -8307,23 +8467,23 @@ def _keep_loaded_state_across_response_compaction(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
     request: _messages.ModelRequest,
     delivered: list[_enqueue.CapabilityLoadRecord],
-) -> list[_enqueue.CapabilityLoadRecord]:
+) -> tuple[list[_enqueue.CapabilityLoadRecord], list[_messages.CapabilityPart]]:
     """Record on `request` the capability loads and tool discoveries a compaction inside a model request dropped.
 
     Such a compaction's part comes back in the response, so no `compact_history` hook runs to record them again (see
     `_keep_capability_loads`). Restored when the next request is prepared rather than when the response is committed,
     which would put a request between the response's tool calls and their results, or after a final answer. A no-op
-    once recorded. Returns the records ahead of `delivered`, the loads already on `request`: a discovery's reveal
-    right after a `CapabilityLoadDeltaPart` would pass for what that load revealed. The capability parts that must
-    survive compaction it dropped go on `request` too, ahead of the records, unless a newer part of the same key is
-    on its way: on `request` already, or queued `'asap'`, which this step delivers once hooks run.
+    once recorded. Returns the records ahead of `delivered`, the loads already on `request` (a discovery's reveal
+    right after a `CapabilityLoadDeltaPart` would pass for what that load revealed), together with the surviving
+    capability parts added back onto `request` ahead of the records, unless a newer part of the same key is on its
+    way: on `request` already, or queued `'asap'`, which this step delivers once hooks run.
     """
     history = ctx.state.message_history
     index = latest_compaction_index(history)
     # Any compaction response, `run_id` or not: a UI adapter or a store that drops message metadata rebuilds history
     # without it (#17183).
     if index is None or not isinstance(history[index], _messages.ModelResponse):
-        return delivered
+        return delivered, []
     # A capability unloaded from code stays unloaded: a `process_history` can drop the record of that unload from
     # ahead of the compaction, where its load still is, and it's recorded again after the compaction instead.
     deferred_ids = deferred_capability_ids(build_run_context(ctx))
@@ -8338,9 +8498,9 @@ def _keep_loaded_state_across_response_compaction(
         for part in message.parts
         if isinstance(part, _enqueue.CapabilityLoadRecord)
     ]
-    surviving = [
-        part
-        for message in keep_surviving_parts(
+    surviving = _added_capability_parts(
+        history,
+        keep_surviving_parts(
             history[:index],
             history,
             kept_from=len(history),
@@ -8351,13 +8511,11 @@ def _keep_loaded_state_across_response_compaction(
                 if pending.priority == 'asap'
                 for message in pending.messages
             ],
-        )
-        if isinstance(message, _messages.ModelRequest) and id(message) not in existing
-        for part in message.parts
-    ]
+        ),
+    )
     kept = len(request.parts) - len(delivered)
     request.parts = [*request.parts[:kept], *surviving, *records, *request.parts[kept:]]
-    return [*records, *delivered]
+    return [*records, *delivered], surviving
 
 
 def _reveal_tools_of_loads_before_run(

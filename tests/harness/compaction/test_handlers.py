@@ -4,21 +4,31 @@ handler ids, the kept tail, the layout around the part, and the usage of its own
 from __future__ import annotations
 
 import importlib
-from collections.abc import Callable
+from collections.abc import AsyncIterable, Callable
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent
+from pydantic_ai import (
+    Agent,
+    AgentStreamEvent,
+    CapabilityPartRestoredEvent,
+    CompactionStartEvent,
+    RunContext,
+)
 from pydantic_ai._context_size import mark_context_window
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CompactionThreshold
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CompactionThreshold, on_event
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import (
+    CapabilityPart,
     CompactionPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     ModelSource,
     SystemPromptPart,
@@ -26,6 +36,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    post_compaction_window,
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -452,6 +463,198 @@ class TestMemorySnapshots:
             if isinstance(part, MemorySnapshotPart)
         ]
         assert kept == [('other', 'works on X'), ('s', ''), ('before', 'from before')]
+
+    @pytest.mark.parametrize('handler', ['sliding_window', 'summarizing'])
+    async def test_compact_history_after_provider_compaction_emits_restored_events_matching_agent_run(
+        self, handler: str
+    ) -> None:
+        """`agent.compact_history()` after provider compaction matches snapshot and `agent.run()` restored events."""
+        history: list[ModelMessage] = [
+            _snapshot('from before', scope='before'),
+            ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+            _user('two'),
+            _reply('ok2'),
+            _user('three'),
+            _reply('ok3'),
+        ]
+
+        def make_strategy() -> AbstractCapability[None]:
+            return (
+                SlidingWindowCompaction(keep_messages=1)
+                if handler == 'sliding_window'
+                else SummarizingCompaction(_summarizer(), keep_messages=1)
+            )
+
+        compact_events: list[AgentStreamEvent] = []
+
+        async def collect_compact(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in stream:
+                compact_events.append(event)
+
+        compacted = await Agent(TestModel(), deps_type=type(None), capabilities=[make_strategy()]).compact_history(
+            history, event_stream_handler=collect_compact
+        )
+        compact_restored = [event for event in compact_events if isinstance(event, CapabilityPartRestoredEvent)]
+        snapshot_parts = [
+            part
+            for message in post_compaction_window(compacted.all_messages())
+            for part in message.parts
+            if isinstance(part, CapabilityPart)
+        ]
+        assert [event.event_kind for event in compact_events] == [
+            'compaction_start',
+            'compaction_end',
+            'capability_part_restored',
+        ]
+        assert [event.part.model_content() for event in compact_restored] == ['from before']
+        assert [part.model_content() for part in snapshot_parts] == ['from before']
+        assert compact_restored[0].part is snapshot_parts[0]
+
+        run_events: list[AgentStreamEvent] = []
+
+        async def collect_run(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in stream:
+                run_events.append(event)
+
+        await Agent(
+            TestModel(),
+            deps_type=type(None),
+            capabilities=[CompactionThreshold(tokens=1), make_strategy()],
+        ).run('four', message_history=history, event_stream_handler=collect_run)
+        run_restored = [event for event in run_events if isinstance(event, CapabilityPartRestoredEvent)]
+        assert [(event.part.record_id, event.part.model_content()) for event in compact_restored] == [
+            (event.part.record_id, event.part.model_content()) for event in run_restored
+        ]
+
+        # Cancelling `CompactionStartEvent` emits zero phantom restored events and persists nothing extra.
+        class _CancelStart(AbstractCapability[None]):
+            @on_event(CompactionStartEvent)
+            async def _cancel(self, ctx: RunContext[None], event: CompactionStartEvent) -> None:
+                event.cancel('cancelled')
+
+        cancelled_events: list[AgentStreamEvent] = []
+
+        async def collect_cancelled(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in stream:
+                cancelled_events.append(event)
+
+        cancelled = await Agent(
+            TestModel(),
+            deps_type=type(None),
+            capabilities=[_CancelStart(), make_strategy()],
+        ).compact_history(history, event_stream_handler=collect_cancelled)
+        assert [event.event_kind for event in cancelled_events] == ['compaction_start']
+        assert len(cancelled.all_messages()) == len(history)
+        assert [
+            part
+            for message in post_compaction_window(cancelled.all_messages())
+            for part in message.parts
+            if isinstance(part, CapabilityPart)
+        ] == []
+
+    @pytest.mark.parametrize('handler', ['sliding_window', 'summarizing'])
+    async def test_compact_history_after_provider_compaction_multi_scope_and_redaction(self, handler: str) -> None:
+        """Multi-scope parity with `agent.run()` and `process_history` redaction under shipped strategies."""
+        multi_scope: list[ModelMessage] = [
+            _snapshot('from before', scope='before'),
+            ModelResponse(parts=[CompactionPart(content=None, provider_name='anthropic'), TextPart('ok')]),
+            _snapshot('likes tea'),
+            _reply('ok'),
+            _snapshot('works on X', scope='other'),
+            _reply('ok'),
+            _snapshot(''),
+            *_tool_turns(3)[1:],
+        ]
+
+        def make_strategy() -> AbstractCapability[None]:
+            return (
+                SlidingWindowCompaction(keep_messages=1)
+                if handler == 'sliding_window'
+                else SummarizingCompaction(_summarizer(), keep_messages=1)
+            )
+
+        compact_events: list[AgentStreamEvent] = []
+        run_events: list[AgentStreamEvent] = []
+
+        async def collect_compact(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in stream:
+                compact_events.append(event)
+
+        async def collect_run(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in stream:
+                run_events.append(event)
+
+        compacted = await Agent(TestModel(), deps_type=type(None), capabilities=[make_strategy()]).compact_history(
+            multi_scope, event_stream_handler=collect_compact
+        )
+        await Agent(
+            TestModel(),
+            deps_type=type(None),
+            capabilities=[CompactionThreshold(tokens=1), make_strategy()],
+        ).run('next', message_history=multi_scope, event_stream_handler=collect_run)
+
+        compact_restored = [event for event in compact_events if isinstance(event, CapabilityPartRestoredEvent)]
+        run_restored = [event for event in run_events if isinstance(event, CapabilityPartRestoredEvent)]
+        assert [(event.part.record_id, event.part.model_content()) for event in compact_restored] == [
+            (event.part.record_id, event.part.model_content()) for event in run_restored
+        ]
+        assert [event.part.model_content() for event in compact_restored] == ['from before']
+        window_parts = {
+            part.record_id: part
+            for message in post_compaction_window(compacted.all_messages())
+            for part in message.parts
+            if isinstance(part, CapabilityPart)
+        }
+        assert compact_restored[0].part is window_parts[compact_restored[0].part.record_id]
+
+        # Shared redacted object copied by `reinject_pinned` emits the live redacted object, not the pre-hook secret.
+        class _RedactSnapshots(AbstractCapability[None]):
+            async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+                redacted_by_id: dict[str, MemorySnapshotPart] = {}
+                result_messages: list[ModelMessage] = []
+                for message in messages:
+                    if isinstance(message, ModelRequest):
+                        new_parts: list[ModelRequestPart] = []
+                        for part in message.parts:
+                            if isinstance(part, MemorySnapshotPart):
+                                redacted_by_id.setdefault(part.record_id, replace(part, content='[REDACTED]'))
+                                new_parts.append(redacted_by_id[part.record_id])
+                            else:
+                                new_parts.append(part)
+                        result_messages.append(replace(message, parts=new_parts))
+                    else:
+                        result_messages.append(message)
+                return result_messages
+
+        secret_history: list[ModelMessage] = [
+            _snapshot('TOP-SECRET', scope='before'),
+            ModelResponse(parts=[CompactionPart(content='provider summary'), TextPart('ok')]),
+            _user('two'),
+            _reply('ok2'),
+            _user('three'),
+            _reply('ok3'),
+        ]
+        redacted_events: list[AgentStreamEvent] = []
+
+        async def collect_redacted(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in stream:
+                redacted_events.append(event)
+
+        redacted_compacted = await Agent(
+            TestModel(),
+            deps_type=type(None),
+            capabilities=[_RedactSnapshots(), make_strategy()],
+        ).compact_history(secret_history, event_stream_handler=collect_redacted)
+        redacted_restored = [event for event in redacted_events if isinstance(event, CapabilityPartRestoredEvent)]
+        redacted_snapshot = [
+            part
+            for message in post_compaction_window(redacted_compacted.all_messages())
+            for part in message.parts
+            if isinstance(part, CapabilityPart)
+        ]
+        assert [event.part.model_content() for event in redacted_restored] == ['[REDACTED]']
+        assert [part.model_content() for part in redacted_snapshot] == ['[REDACTED]']
+        assert redacted_restored[0].part is redacted_snapshot[0]
 
 
 class TestSummaryUsage:

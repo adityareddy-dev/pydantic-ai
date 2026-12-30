@@ -497,6 +497,7 @@ def keep_surviving_parts(
     kept_from: int,
     run_id: str | None,
     upcoming: Sequence[ModelMessage] = (),
+    ignored: ModelMessage | None = None,
 ) -> list[ModelMessage]:
     """Add again each capability part that must survive compaction that *compacted* dropped from *original*.
 
@@ -505,8 +506,9 @@ def keep_surviving_parts(
     it's added again as stored, in a request of its own where the load records go. Unless *compacted*'s window already
     holds a part of its key created as late or later, such as a fresher state or a redacted replacement a
     `compact_history` hook wrote: that one supersedes it. So does one in *upcoming*, the messages on their way into
-    that window, such as what a tool enqueued for the request being prepared. A no-op when nothing was dropped,
-    including on its own result.
+    that window, such as what a tool enqueued for the request being prepared. A message passed as *ignored* (such as
+    `compact_history()`'s throwaway request, removed once the run ends) does not count as keeping or superseding parts.
+    A no-op when nothing was dropped, including on its own result.
 
     A part of a kind whose `lifetime` is `'run'` is added again only while its run, *run_id*, is the one recording
     it: its `origin_run_id`, or else the `run_id` of the message it's in. A part added again carries its run as its
@@ -514,6 +516,8 @@ def keep_surviving_parts(
     """
     origins = _origin_run_ids(original)
     window = post_compaction_window(compacted)
+    if ignored is not None:
+        window = [message for message in window if message is not ignored]
     kept = {part.record_id for message in window for part in message.parts if isinstance(part, CapabilityPart)}
     newest = {part._compaction_survival_key(): part for part in surviving_parts([*window, *upcoming])}  # pyright: ignore[reportPrivateUsage]
     dropped = [
